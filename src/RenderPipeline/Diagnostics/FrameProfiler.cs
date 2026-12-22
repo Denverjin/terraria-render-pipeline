@@ -11,7 +11,8 @@ namespace RenderPipeline.Diagnostics
         LightingStage = 3,
         CustomPasses = 4,
         ProfilerHud = 5,
-        Count = 6
+        ChunkTileDraw = 6,
+        Count = 7
     }
 
     /// <summary>

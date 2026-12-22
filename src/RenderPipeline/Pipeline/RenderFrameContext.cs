@@ -32,5 +32,8 @@ namespace RenderPipeline.Pipeline
         // Published by GpuLightingPass for downstream GPU tile/entity shaders.
         public RenderTarget2D ActiveLightTexture;
         public Rectangle ActiveLightArea;
+        public int LightCapacityWidth;
+        public int LightCapacityHeight;
+        public bool LightUsingFp16;
     }
 }

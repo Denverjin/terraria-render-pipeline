@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
@@ -10,10 +11,12 @@ using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using RenderPipeline.Diagnostics;
 using RenderPipeline.Pipeline;
+using RenderPipeline.Pipeline.Passes;
 using RenderPipeline.Snapshot;
 using RenderPipeline.Timing;
 using Terraria;
 using Terraria.Enums;
+using Terraria.GameContent.Drawing;
 using Terraria.GameInput;
 using Terraria.Graphics.CameraModifiers;
 using TerrariaModder.Core.Logging;
@@ -41,6 +44,7 @@ namespace RenderPipeline.Patches
         private static WorldSnapshotRing _snapshots;
         private static FrameProfiler _profiler;
         private static RenderPassHost _passHost;
+        private static ChunkTilePass _chunkTilePass;
 
         private static PropertyInfo _vsyncProp;
         private static MethodInfo _applyChangesMethod;
@@ -50,6 +54,9 @@ namespace RenderPipeline.Patches
         private static bool _setDisplayModeVSyncPatched;
         private static bool _doDrawLightingPatched;
         private static bool _cameraTranspilerPatched;
+        private static bool _chunkTileHooksPatched;
+        private static int _chunkDirtyHooksCount;
+        private static bool _skipOwnedSolidTiles;
 
         private static uint _updateCountBeforeDoUpdate;
         private static FrameSkipMode _savedFrameSkipMode;
@@ -67,6 +74,8 @@ namespace RenderPipeline.Patches
         public static bool VSyncWritesPatched => _doUpdateVSyncPatched && _setDisplayModeVSyncPatched;
         public static bool DoDrawLightingPatched => _doDrawLightingPatched;
         public static bool CameraTranspilerPatched => _cameraTranspilerPatched;
+        public static bool ChunkTileHooksPatched => _chunkTileHooksPatched;
+        public static int ChunkDirtyHooksCount => _chunkDirtyHooksCount;
         public static bool CanSuspend => !_wasOverriding && !_renderTargetsNeedRebuild && !_rebuildingRenderTargets;
         public static RenderFrameContext LastFrameContext => _lastFrameContext;
 
@@ -76,7 +85,8 @@ namespace RenderPipeline.Patches
             LightingCadence lightingCadence,
             WorldSnapshotRing snapshots,
             FrameProfiler profiler,
-            RenderPassHost passHost)
+            RenderPassHost passHost,
+            ChunkTilePass chunkTilePass = null)
         {
             _log = log;
             _clock = clock;
@@ -84,6 +94,7 @@ namespace RenderPipeline.Patches
             _snapshots = snapshots;
             _profiler = profiler;
             _passHost = passHost;
+            _chunkTilePass = chunkTilePass;
         }
 
         public static bool InitializeReflection()
@@ -116,6 +127,9 @@ namespace RenderPipeline.Patches
             _setDisplayModeVSyncPatched = false;
             _doDrawLightingPatched = false;
             _cameraTranspilerPatched = false;
+            _chunkTileHooksPatched = false;
+            _chunkDirtyHooksCount = 0;
+            _skipOwnedSolidTiles = false;
 
             // 1. SuppressDraw: allow partial display frames between 60 Hz logic ticks.
             var suppressDraw = FindSuppressDraw();
@@ -207,7 +221,89 @@ namespace RenderPipeline.Patches
                 }
             }
 
-            _log?.Info($"[EngineHooks] Applied all hooks (VSync={VSyncWritesPatched}, Lighting={DoDrawLightingPatched}, Camera={CameraTranspilerPatched})");
+            // 9. Milestone 3 chunked GPU solid terrain rendering, selective TileDrawing skip, and dirty invalidation.
+            ApplyChunkTileHooks(harmony);
+
+            _log?.Info($"[EngineHooks] Applied all hooks (VSync={VSyncWritesPatched}, Lighting={DoDrawLightingPatched}, Camera={CameraTranspilerPatched}, ChunkTiles={ChunkTileHooksPatched}, DirtyHooks={ChunkDirtyHooksCount})");
+        }
+
+        private static void ApplyChunkTileHooks(Harmony harmony)
+        {
+            bool solidDrawPatched = false;
+            bool tileDrawPatched = false;
+            bool drawSinglePatched = false;
+
+            var solidTilesMethod = typeof(Main).GetMethod(
+                "DoDraw_Tiles_Solid",
+                BindingFlags.NonPublic | BindingFlags.Instance,
+                null, Type.EmptyTypes, null);
+            if (solidTilesMethod != null)
+            {
+                harmony.Patch(solidTilesMethod,
+                    prefix: new HarmonyMethod(typeof(EngineHooks), nameof(DoDraw_Tiles_Solid_Prefix)) { priority = Priority.First });
+                solidDrawPatched = true;
+            }
+
+            var tileDrawMethod = typeof(TileDrawing).GetMethod(
+                nameof(TileDrawing.Draw),
+                BindingFlags.Public | BindingFlags.Instance,
+                null, new[] { typeof(bool), typeof(bool), typeof(int) }, null);
+            if (tileDrawMethod != null)
+            {
+                harmony.Patch(tileDrawMethod,
+                    prefix: new HarmonyMethod(typeof(EngineHooks), nameof(TileDrawing_Draw_Prefix)) { priority = Priority.First },
+                    finalizer: new HarmonyMethod(typeof(EngineHooks), nameof(TileDrawing_Draw_Finalizer)) { priority = Priority.Last });
+                tileDrawPatched = true;
+            }
+
+            var drawSingleMethod = typeof(TileDrawing).GetMethod(
+                "DrawSingleTile",
+                BindingFlags.NonPublic | BindingFlags.Instance,
+                null, new[] { typeof(Vector2), typeof(Vector2), typeof(int), typeof(int) }, null);
+            if (drawSingleMethod != null)
+            {
+                harmony.Patch(drawSingleMethod,
+                    prefix: new HarmonyMethod(typeof(EngineHooks), nameof(TileDrawing_DrawSingleTile_Prefix)) { priority = Priority.First });
+                drawSinglePatched = true;
+            }
+
+            _chunkTileHooksPatched = solidDrawPatched && tileDrawPatched && drawSinglePatched;
+
+            // Dirty chunk invalidation hooks covering mining, placement, framing, hammering, painting, wiring, and multiplayer sync.
+            var dirtyIJ = new HarmonyMethod(typeof(EngineHooks), nameof(MarkTileDirty_IJ_Postfix));
+            var dirtyXY = new HarmonyMethod(typeof(EngineHooks), nameof(MarkTileDirty_XY_Postfix));
+
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.SquareTileFrame),
+                new[] { typeof(int), typeof(int), typeof(bool) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.KillTile),
+                new[] { typeof(int), typeof(int), typeof(bool), typeof(bool), typeof(bool) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.PlaceTile),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(bool), typeof(bool), typeof(int), typeof(int) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.PoundTile),
+                new[] { typeof(int), typeof(int) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.SlopeTile),
+                new[] { typeof(int), typeof(int), typeof(int), typeof(bool), typeof(bool) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.paintTile),
+                new[] { typeof(int), typeof(int), typeof(byte), typeof(bool), typeof(bool) }, dirtyXY);
+            PatchPostfixIfFound(harmony, typeof(WorldGen), nameof(WorldGen.paintCoatTile),
+                new[] { typeof(int), typeof(int), typeof(byte), typeof(bool), typeof(bool) }, dirtyXY);
+            PatchPostfixIfFound(harmony, typeof(Wiring), nameof(Wiring.ActuateForced),
+                new[] { typeof(int), typeof(int) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(Wiring), nameof(Wiring.Actuate),
+                new[] { typeof(int), typeof(int) }, dirtyIJ);
+            PatchPostfixIfFound(harmony, typeof(NetMessage), nameof(NetMessage.DecompressTileBlock_Inner),
+                new[] { typeof(BinaryReader), typeof(int), typeof(int), typeof(int), typeof(int) },
+                new HarmonyMethod(typeof(EngineHooks), nameof(MarkAreaDirty_Decompress_Postfix)));
+        }
+
+        private static void PatchPostfixIfFound(Harmony harmony, Type type, string methodName, Type[] argTypes, HarmonyMethod postfix)
+        {
+            var m = type.GetMethod(methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static, null, argTypes, null);
+            if (m != null)
+            {
+                harmony.Patch(m, postfix: postfix);
+                _chunkDirtyHooksCount++;
+            }
         }
 
         public static void ResetTransientState()
@@ -216,6 +312,7 @@ namespace RenderPipeline.Patches
             _lastCameraModifierOffset = Vector2.Zero;
             _drawStartTimestamp = 0;
             _lastPerfLogTimestamp = 0;
+            _skipOwnedSolidTiles = false;
             _clock?.Reset();
             _lightingCadence?.Reset();
             _profiler?.Reset();
@@ -442,6 +539,7 @@ namespace RenderPipeline.Patches
                 Main.PreventUpdatingTargets = true;
                 _initTargetsMethod.Invoke(Main.instance, null);
                 Main.instance.ResetAllContentBasedRenderTargets();
+                _chunkTilePass?.ResetWorldState();
                 return true;
             }
             catch (Exception ex)
@@ -593,13 +691,17 @@ namespace RenderPipeline.Patches
             string lightTag = (gpuPass != null && gpuPass.OverridesVanilla)
                 ? $"GPU({gpuPass.DisplayName},allocs={gpuPass.SurfaceAllocationCount},scan={gpuPass.FullScanCount}/{gpuPass.CachedFastScanCount})"
                 : "CPU";
+            string chunkTag = (_chunkTilePass != null && _chunkTilePass.OverridesVanilla)
+                ? $"Chunks(V={_chunkTilePass.VisibleChunkCount},DC={_chunkTilePass.LastDrawCalls},C={_chunkTilePass.CachedChunkCount},reb={_chunkTilePass.TotalRebuilds})"
+                : "Chunks(Legacy)";
             _log.Info(
                 $"[perf] GPU='{_lastFrameContext.AdapterDescription}' {_lastFrameContext.ScreenWidth}x{_lastFrameContext.ScreenHeight} {_lastFrameContext.GraphicsProfile} | " +
                 $"FPS={_profiler.DisplayFps:F1} TPS={_profiler.LogicTps:F1} Avg={_profiler.AvgFrameMs:F2}ms 1%={_profiler.OnePercentLowMs:F2}ms Pk={_profiler.PeakFrameMs:F1}ms | " +
                 $"Snap={_profiler.GetSectionMicroseconds(ProfileSection.SnapshotCapture):F0}us " +
                 $"Light={_profiler.GetSectionMicroseconds(ProfileSection.LightingStage):F0}us " +
+                $"Chunk={_profiler.GetSectionMicroseconds(ProfileSection.ChunkTileDraw):F0}us " +
                 $"Draw={_profiler.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0}us " +
-                $"Hud={_profiler.GetSectionMicroseconds(ProfileSection.ProfilerHud):F0}us | {lightTag}");
+                $"Hud={_profiler.GetSectionMicroseconds(ProfileSection.ProfilerHud):F0}us | {lightTag} | {chunkTag}");
         }
 
         public static IEnumerable<CodeInstruction> DoDraw_Lighting_Transpiler(IEnumerable<CodeInstruction> instructions)
@@ -811,6 +913,54 @@ namespace RenderPipeline.Patches
                 PlayerInput.UpdateMainMouse();
             }
             catch { }
+        }
+
+        #endregion
+
+        #region Chunked GPU Solid Tiles
+
+        public static void DoDraw_Tiles_Solid_Prefix()
+        {
+            var pass = _chunkTilePass;
+            if (pass == null || !pass.OverridesVanilla)
+                return;
+
+            pass.RenderSolidChunks(ref _lastFrameContext);
+        }
+
+        public static void TileDrawing_Draw_Prefix(bool solidLayer, out bool __state)
+        {
+            __state = _skipOwnedSolidTiles;
+            var pass = _chunkTilePass;
+            _skipOwnedSolidTiles = solidLayer && pass != null && pass.OverridesVanilla;
+        }
+
+        public static Exception TileDrawing_Draw_Finalizer(Exception __exception, bool __state)
+        {
+            _skipOwnedSolidTiles = __state;
+            return __exception;
+        }
+
+        public static bool TileDrawing_DrawSingleTile_Prefix(int tileX, int tileY)
+        {
+            if (!_skipOwnedSolidTiles)
+                return true;
+            return !_chunkTilePass.IsTileOwnedByReadyChunkFast(tileX, tileY);
+        }
+
+        public static void MarkTileDirty_IJ_Postfix(int i, int j)
+        {
+            _chunkTilePass?.MarkTileDirty(i, j, 1);
+        }
+
+        public static void MarkTileDirty_XY_Postfix(int x, int y)
+        {
+            _chunkTilePass?.MarkTileDirty(x, y, 1);
+        }
+
+        public static void MarkAreaDirty_Decompress_Postfix(int xStart, int yStart, int width, int height)
+        {
+            _chunkTilePass?.MarkAreaDirty(xStart - 1, yStart - 1, xStart + width + 1, yStart + height + 1);
         }
 
         #endregion

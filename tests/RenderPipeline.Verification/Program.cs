@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
@@ -12,6 +13,7 @@ using RenderPipeline.Patches;
 using RenderPipeline.Pipeline;
 using RenderPipeline.Pipeline.Passes;
 using RenderPipeline.Snapshot;
+using RenderPipeline.Tiles;
 using RenderPipeline.Timing;
 using Terraria.Graphics.Light;
 using TerrariaModder.Core.Manifest;
@@ -161,14 +163,18 @@ namespace RenderPipeline.Verification
 
                 Console.WriteLine("\n=== 5. Real Terraria 1.4.6.2 Full EngineHooks Harmony JIT Verification ===");
                 Assert(EngineHooks.InitializeReflection(), "EngineHooks.InitializeReflection succeeded against real Terraria.exe");
-                EngineHooks.BindServices(null, clock, cadence, new WorldSnapshotRing(1, 1, 1, 1, 1, 1), prof, host);
+                var unattachedGpuForHooks = new GpuLightingPass();
+                var unattachedChunkForHooks = new ChunkTilePass(unattachedGpuForHooks);
+                EngineHooks.BindServices(null, clock, cadence, new WorldSnapshotRing(1, 1, 1, 1, 1, 1), prof, host, unattachedChunkForHooks);
                 var harmony = new Harmony("verify.renderpipeline.standalone");
                 EngineHooks.ApplyAll(harmony);
                 Assert(EngineHooks.VSyncWritesPatched, "DoUpdate (2) + SetDisplayMode (1) VSync transpilers matched");
                 Assert(EngineHooks.DoDrawLightingPatched, "DoDraw lighting cadence transpiler matched 1 per-frame call");
                 Assert(EngineHooks.CameraTranspilerPatched, "DoDraw_UpdateCameraPosition sub-pixel transpiler matched");
+                Assert(EngineHooks.ChunkTileHooksPatched, "DoDraw_Tiles_Solid, TileDrawing.Draw & DrawSingleTile chunk hooks matched");
+                Assert(EngineHooks.ChunkDirtyHooksCount == 10, $"All 10 WorldGen/Wiring/NetMessage dirty-invalidation hooks bound (got {EngineHooks.ChunkDirtyHooksCount})");
                 harmony.UnpatchAll("verify.renderpipeline.standalone");
-                Assert(true, "All 8 Harmony patch groups compiled & unpatched cleanly");
+                Assert(true, "All 9 Harmony patch groups compiled & unpatched cleanly");
 
                 Console.WriteLine("\n=== 6. Milestone 2 GPU Lighting Shader, Bridge & Propagation Parity Verification ===");
                 byte[] shaderBytes = GpuLightSolver.LoadEmbeddedShaderBytecode();
@@ -285,6 +291,42 @@ namespace RenderPipeline.Verification
                 // 9) Safe fallback check: GpuLightingPass without attached GraphicsDevice does not override vanilla
                 var unattachedGpuPass = new GpuLightingPass();
                 Assert(!unattachedGpuPass.OverridesVanilla, "Unattached GpuLightingPass falls back cleanly to CPU lighting");
+
+                Console.WriteLine("\n=== 7. Milestone 3 Chunked GPU Solid Tiles Verification ===");
+                byte[] chunkShaderBytes = ChunkTilePass.LoadEmbeddedShaderBytecode();
+                Assert(chunkShaderBytes != null && chunkShaderBytes.Length > 500,
+                    $"Embedded ChunkTile.fxb loaded ({chunkShaderBytes?.Length ?? 0} bytes)");
+                uint chunkMagic = BitConverter.ToUInt32(chunkShaderBytes, 0);
+                Assert(chunkMagic == 0xBCF00BCFu, $"ChunkTile.fxb has valid XNA 4.0 Effect magic 0x{chunkMagic:X8}");
+
+                int vertexStride = ChunkTileVertex.Declaration.VertexStride;
+                int structSize = Marshal.SizeOf(typeof(ChunkTileVertex));
+                Assert(vertexStride == 24 && structSize == 24,
+                    $"ChunkTileVertex layout matches 24-byte stride (decl={vertexStride}, marshal={structSize})");
+
+                TileChunkCache.TileToChunk(31, 32, out int cxA, out int cyA);
+                TileChunkCache.TileToChunk(32, 63, out int cxB, out int cyB);
+                Assert(cxA == 0 && cyA == 1 && cxB == 1 && cyB == 1,
+                    $"TileToChunk maps 32x32 boundaries accurately ((31,32)->({cxA},{cyA}), (32,63)->({cxB},{cyB}))");
+                Assert(TileChunkCache.PackKey(cxA, cyA) != TileChunkCache.PackKey(cxB, cyB) &&
+                       TileChunkCache.PackKey(-1, 5) != TileChunkCache.PackKey(1, 5),
+                    "TileChunkCache.PackKey produces distinct 64-bit keys across signed coordinates");
+
+                using (var cache = new TileChunkCache())
+                {
+                    cache.PrepareVisibleChunks(null, 0, 0, 63, 63, false, false);
+                    Assert(cache.CachedChunkCount == 4, $"2x2 chunk viewport populates 4 cache slots (got {cache.CachedChunkCount})");
+                    Assert(!cache.IsTileOwnedByReadyChunk(10, 10), "Unbuilt chunks report false ownership so vanilla renders them");
+
+                    // Push 20x10 = 200 chunks through cache to verify LRU eviction caps at MaxCachedChunks (160).
+                    cache.PrepareVisibleChunks(null, 0, 0, 20 * 32 - 1, 10 * 32 - 1, false, false);
+                    Assert(cache.CachedChunkCount == TileChunkCache.MaxCachedChunks,
+                        $"LRU eviction enforces MaxCachedChunks={TileChunkCache.MaxCachedChunks} (got {cache.CachedChunkCount})");
+                }
+
+                var unattachedChunkPass = new ChunkTilePass(unattachedGpuPass);
+                Assert(!unattachedChunkPass.OverridesVanilla && !unattachedChunkPass.IsTileOwnedByReadyChunk(16, 16),
+                    "Unattached ChunkTilePass falls back cleanly to vanilla TileTarget");
 
                 Console.WriteLine("\nALL RENDER PIPELINE VERIFICATIONS PASSED!");
                 return 0;

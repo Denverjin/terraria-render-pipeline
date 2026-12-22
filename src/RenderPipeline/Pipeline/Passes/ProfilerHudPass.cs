@@ -38,7 +38,7 @@ namespace RenderPipeline.Pipeline.Passes
             const int panelWidth = 348;
             const int graphHeight = 56;
             int passRows = _host != null ? _host.Entries.Count : 0;
-            int panelHeight = 194 + graphHeight + passRows * 14;
+            int panelHeight = 209 + graphHeight + passRows * 14;
 
             int x = Math.Max(12, UIRenderer.ScreenWidth - panelWidth - 16);
             int y = 64;
@@ -85,8 +85,21 @@ namespace RenderPipeline.Pipeline.Passes
                 cy += 15;
             }
 
+            // Chunked GPU solid tiles summary
+            var chunkPass = _host?.GetPass(RenderStage.StaticWorldLayers) as ChunkTilePass;
+            if (chunkPass != null && chunkPass.OverridesVanilla)
+            {
+                string chunkLine = $"Chunks GPU: V:{chunkPass.VisibleChunkCount} DC:{chunkPass.LastDrawCalls} C:{chunkPass.CachedChunkCount} R:{chunkPass.LastRebuiltCount} ({chunkPass.LastDrawUs:F0}us)";
+                UIRenderer.DrawTextSmall(chunkLine, cx, cy, 125, 245, 205);
+            }
+            else
+            {
+                UIRenderer.DrawTextSmall("Chunks GPU: Legacy TileTarget Fallback", cx, cy, 200, 195, 165);
+            }
+            cy += 15;
+
             // Section timings in microseconds
-            string secLine = $"Snap:{prof.GetSectionMicroseconds(ProfileSection.SnapshotCapture):F0}us  Draw:{prof.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0}us  Light:{prof.GetSectionMicroseconds(ProfileSection.LightingStage):F0}us";
+            string secLine = $"Snap:{prof.GetSectionMicroseconds(ProfileSection.SnapshotCapture):F0} Draw:{prof.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0} Lt:{prof.GetSectionMicroseconds(ProfileSection.LightingStage):F0} Ch:{prof.GetSectionMicroseconds(ProfileSection.ChunkTileDraw):F0}us";
             UIRenderer.DrawTextSmall(secLine, cx, cy, 165, 235, 180);
             cy += 15;
 

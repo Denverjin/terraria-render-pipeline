@@ -30,6 +30,12 @@ namespace RenderPipeline.Config
         [Client, Label("GPU Propagation Passes"), Description("Number of horizontal+vertical GPU propagation rounds (each round propagates 12 tiles; 3 = 36 tiles, 4 = 48 tiles)."), Range(1, 5)]
         public int GpuLightingPasses { get; set; } = 3;
 
+        [Client, Label("GPU Chunked Solid Tiles"), Description("Batch static 32x32 world-space solid terrain chunks in GPU vertex buffers and sample live GPU lighting per pixel.")]
+        public bool GpuChunkTiles { get; set; } = true;
+
+        [Client, Label("Chunk Rebuilds Per Frame"), Description("Maximum number of dirty 32x32 tile chunks rebuilt per display frame during world panning or mining (1-16)."), Range(1, 16)]
+        public int ChunkRebuildsPerFrame { get; set; } = 4;
+
         [Client, Label("CPU Fallback Lighting Rate"), Description("Four-stage Color lighting relights per second when GPU Lighting is disabled or unavailable."), Options("15 Hz (Vanilla)", "30 Hz", "60 Hz", "Every Frame")]
         public string LightingRefreshRate { get; set; } = "15 Hz (Vanilla)";
 

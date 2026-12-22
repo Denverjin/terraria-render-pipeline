@@ -65,6 +65,9 @@ namespace RenderPipeline.Pipeline.Passes
         public long CachedFastScanCount => _bridge.CachedFastScanCount;
         public RenderTarget2D ActiveLightTexture => _solver.ActiveLightTexture;
         public Rectangle ActiveLightArea => _solver.ActiveLightArea;
+        public int LightCapacityWidth => _solver.CapacityWidth;
+        public int LightCapacityHeight => _solver.CapacityHeight;
+        public bool LightUsingFp16 => _solver.UsingFp16;
         public bool IsSolverReady => _solverReady;
 
         public GpuLightingPass(ILogger log = null)
@@ -146,8 +149,7 @@ namespace RenderPipeline.Pipeline.Passes
             if (!shouldSolveNow)
             {
                 Main.renderCount = VanillaNoRenderStage;
-                context.ActiveLightTexture = _solver.ActiveLightTexture;
-                context.ActiveLightArea = _solver.ActiveLightArea;
+                PublishLightContext(ref context);
                 return;
             }
 
@@ -194,8 +196,7 @@ namespace RenderPipeline.Pipeline.Passes
                     Main.renderCount = auxPhase == 1 ? 1 : (auxPhase == 3 ? 2 : 3);
                 }
 
-                context.ActiveLightTexture = _solver.ActiveLightTexture;
-                context.ActiveLightArea = _solver.ActiveLightArea;
+                PublishLightContext(ref context);
             }
             catch (Exception ex)
             {
@@ -208,6 +209,15 @@ namespace RenderPipeline.Pipeline.Passes
                 LastSolveUs = us;
                 context.Profiler?.RecordSectionMicroseconds(ProfileSection.LightingStage, us);
             }
+        }
+
+        private void PublishLightContext(ref RenderFrameContext context)
+        {
+            context.ActiveLightTexture = _solver.ActiveLightTexture;
+            context.ActiveLightArea = _solver.ActiveLightArea;
+            context.LightCapacityWidth = _solver.CapacityWidth;
+            context.LightCapacityHeight = _solver.CapacityHeight;
+            context.LightUsingFp16 = _solver.UsingFp16;
         }
 
         private bool DecideSolveThisFrame(ref RenderFrameContext context)
