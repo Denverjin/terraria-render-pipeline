@@ -21,7 +21,16 @@ namespace RenderPipeline.Config
         [Client, Label("Responsive Mouse"), Description("Sample hardware mouse coordinates every display frame while the window is focused.")]
         public bool MouseEveryFrame { get; set; } = true;
 
-        [Client, Label("Lighting Refresh"), Description("Four-stage Color lighting relights per second for the legacy bridge. Staggered off logic-tick frames until GPU Lighting replaces it."), Options("15 Hz (Vanilla)", "30 Hz", "60 Hz", "Every Frame")]
+        [Client, Label("GPU Lighting (HiDef)"), Description("Offload Color lighting propagation to an XNA 4.0 HiDef GPU shader instead of the CPU four-stage LightingEngine.")]
+        public bool GpuLighting { get; set; } = true;
+
+        [Client, Label("GPU Lighting Rate"), Description("How often GPU lighting updates when GPU Lighting is enabled."), Options("60 Hz", "30 Hz", "15 Hz")]
+        public string GpuLightingRate { get; set; } = "60 Hz";
+
+        [Client, Label("GPU Propagation Passes"), Description("Number of horizontal+vertical GPU propagation rounds (each round propagates 12 tiles; 3 = 36 tiles, 4 = 48 tiles)."), Range(1, 5)]
+        public int GpuLightingPasses { get; set; } = 3;
+
+        [Client, Label("CPU Fallback Lighting Rate"), Description("Four-stage Color lighting relights per second when GPU Lighting is disabled or unavailable."), Options("15 Hz (Vanilla)", "30 Hz", "60 Hz", "Every Frame")]
         public string LightingRefreshRate { get; set; } = "15 Hz (Vanilla)";
 
         [Client, Label("Capture World Snapshots"), Description("Extract zero-allocation dual-buffered entity snapshots every 60 Hz logic tick for downstream GPU/interpolated render passes.")]

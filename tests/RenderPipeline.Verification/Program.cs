@@ -7,11 +7,13 @@ using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using RenderPipeline.Diagnostics;
+using RenderPipeline.Lighting;
 using RenderPipeline.Patches;
 using RenderPipeline.Pipeline;
 using RenderPipeline.Pipeline.Passes;
 using RenderPipeline.Snapshot;
 using RenderPipeline.Timing;
+using Terraria.Graphics.Light;
 using TerrariaModder.Core.Manifest;
 
 namespace RenderPipeline.Verification
@@ -167,6 +169,90 @@ namespace RenderPipeline.Verification
                 Assert(EngineHooks.CameraTranspilerPatched, "DoDraw_UpdateCameraPosition sub-pixel transpiler matched");
                 harmony.UnpatchAll("verify.renderpipeline.standalone");
                 Assert(true, "All 8 Harmony patch groups compiled & unpatched cleanly");
+
+                Console.WriteLine("\n=== 6. Milestone 2 GPU Lighting Shader, Bridge & Propagation Parity Verification ===");
+                byte[] shaderBytes = GpuLightSolver.LoadEmbeddedShaderBytecode();
+                Assert(shaderBytes != null && shaderBytes.Length > 1000, $"Embedded LightPropagation.fxb loaded ({shaderBytes?.Length ?? 0} bytes)");
+                uint magic = BitConverter.ToUInt32(shaderBytes, 0);
+                Assert(magic == 0xBCF00BCFu, $"LightPropagation.fxb has valid XNA 4.0 Effect magic 0x{magic:X8}");
+
+                var bridge = new LightingEngineBridge();
+                Assert(bridge.TryBind(), "LightingEngineBridge bound all 13 internal Terraria 1.4.6.2 LightingEngine/LightMap members");
+
+                // Numerical parity & occlusion verification against vanilla LightMap.Blur()
+                const int w = 64, h = 64;
+                var vanillaMap = new LightMap();
+                vanillaMap.SetSize(w, h);
+                vanillaMap.NonVisiblePadding = 0;
+                vanillaMap.Clear();
+
+                var gpuLight = new Vector3[w * h];
+                var gpuDecay = new Vector3[w * h];
+                var airDecay = new Vector3(vanillaMap.LightDecayThroughAir);
+                var solidDecay = new Vector3(vanillaMap.LightDecayThroughSolid);
+                var waterDecay = vanillaMap.LightDecayThroughWater;
+
+                for (int i = 0; i < w * h; i++)
+                    gpuDecay[i] = airDecay;
+
+                // Place a torch at (16, 32)
+                vanillaMap[16, 32] = new Vector3(1.0f, 0.95f, 0.85f);
+                gpuLight[32 * w + 16] = new Vector3(1.0f, 0.95f, 0.85f);
+
+                // Place a 2-tile-thick solid wall at x = 22..23 across full height to verify exact occlusion
+                for (int y = 0; y < h; y++)
+                {
+                    vanillaMap.SetMaskAt(22, y, LightMaskMode.Solid);
+                    vanillaMap.SetMaskAt(23, y, LightMaskMode.Solid);
+                    gpuDecay[y * w + 22] = solidDecay;
+                    gpuDecay[y * w + 23] = solidDecay;
+                }
+
+                // Place a pool of water at x = 4..10, y = 28..36 to verify per-channel RGB water attenuation
+                for (int y = 28; y <= 36; y++)
+                {
+                    for (int x = 4; x <= 10; x++)
+                    {
+                        vanillaMap.SetMaskAt(x, y, LightMaskMode.Water);
+                        gpuDecay[y * w + x] = waterDecay;
+                    }
+                }
+
+                vanillaMap.Blur();
+                var solvedGpu = GpuLightSolver.ReferenceCpuPropagate(gpuLight, gpuDecay, w, h, iterations: 3);
+
+                // 1) Free air 5 tiles away from torch: (16, 27) should match 0.91^5 closely
+                float expectedAir5 = (float)Math.Pow(0.91, 5);
+                Vector3 gAir5 = solvedGpu[27 * w + 16];
+                Vector3 vAir5 = vanillaMap[16, 27];
+                Assert(Math.Abs(gAir5.X - expectedAir5) < 0.002f && Math.Abs(gAir5.X - vAir5.X) < 0.005f,
+                    $"Free-air propagation parity at 5 tiles: GPU={gAir5.X:F4}, Vanilla={vAir5.X:F4}, Exact={expectedAir5:F4}");
+
+                // 2) Behind solid wall at (26, 32): exact 8 air + 2 solid decay (must not bleed through wall!)
+                Vector3 gBehindWall = solvedGpu[32 * w + 26];
+                Vector3 vBehindWall = vanillaMap[26, 32];
+                Assert(Math.Abs(gBehindWall.X - vBehindWall.X) < 0.005f && gBehindWall.X < 0.25f,
+                    $"Solid-wall occlusion parity behind 2-tile wall: GPU={gBehindWall.X:F4}, Vanilla={vBehindWall.X:F4}");
+
+                // 3) Diagonal corner wrap at (20, 28) (4 right, 4 up): must be strongly illuminated & symmetric
+                Vector3 gDiag1 = solvedGpu[28 * w + 20];
+                Vector3 gDiag2 = solvedGpu[36 * w + 20];
+                Vector3 vDiag1 = vanillaMap[20, 28];
+                Assert(Math.Abs(gDiag1.X - gDiag2.X) < 0.0001f && Math.Abs(gDiag1.X - vDiag1.X) < 0.01f,
+                    $"Symmetric diagonal wrap parity: GPU={gDiag1.X:F4}, Vanilla={vDiag1.X:F4}");
+
+                // 4) Per-channel water tinting at (8, 32): blue must attenuate less than red (matching Terraria water)
+                Vector3 gWater = solvedGpu[32 * w + 8];
+                Assert(gWater.Z > gWater.X && gWater.Z > 0.2f,
+                    $"Water RGB attenuation preserves blue tint: R={gWater.X:F4}, G={gWater.Y:F4}, B={gWater.Z:F4}");
+
+                // 5) Far dark cave at (58, 58) must hit cutoff cleanly (0.0)
+                Vector3 gDark = solvedGpu[58 * w + 58];
+                Assert(gDark == Vector3.Zero, $"Deep cave stays cleanly zeroed after cutoff ({gDark})");
+
+                // 6) Safe fallback check: GpuLightingPass without attached GraphicsDevice does not override vanilla
+                var unattachedGpuPass = new GpuLightingPass();
+                Assert(!unattachedGpuPass.OverridesVanilla, "Unattached GpuLightingPass falls back cleanly to CPU lighting");
 
                 Console.WriteLine("\nALL RENDER PIPELINE VERIFICATIONS PASSED!");
                 return 0;

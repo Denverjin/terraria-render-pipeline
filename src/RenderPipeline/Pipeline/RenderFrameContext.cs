@@ -27,5 +27,9 @@ namespace RenderPipeline.Pipeline
         public int ScreenHeight;
         public GraphicsProfile GraphicsProfile;
         public string PresentationInterval;
+
+        // Published by GpuLightingPass for downstream GPU tile/entity shaders.
+        public RenderTarget2D ActiveLightTexture;
+        public Rectangle ActiveLightArea;
     }
 }

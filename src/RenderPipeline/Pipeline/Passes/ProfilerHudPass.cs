@@ -63,10 +63,19 @@ namespace RenderPipeline.Pipeline.Passes
             UIRenderer.DrawTextSmall(timingLine, cx, cy, 185, 205, 225);
             cy += 15;
 
-            if (context.LightingCadence != null)
+            if (_host != null && _host.IsStageOverridden(RenderStage.WorldLighting))
+            {
+                var gpuPass = _host.GetPass(RenderStage.WorldLighting) as GpuLightingPass;
+                string gpuLine = gpuPass != null
+                    ? $"Light GPU: {gpuPass.DisplayName}  Solved: {gpuPass.SolvedFrames} ({gpuPass.LastSolveUs:F0}us)"
+                    : "Light GPU: Active";
+                UIRenderer.DrawTextSmall(gpuLine, cx, cy, 125, 245, 175);
+                cy += 15;
+            }
+            else if (context.LightingCadence != null)
             {
                 var lc = context.LightingCadence;
-                string lightLine = $"Light Cadence: {(lc.IsEnabled ? lc.FullRelightsPerSecond + "Hz" : "EveryFrame")}  Run/Skip: {lc.ExecutedStages}/{lc.SkippedStages}";
+                string lightLine = $"Light CPU: {(lc.IsEnabled ? lc.FullRelightsPerSecond + "Hz" : "EveryFrame")}  Run/Skip: {lc.ExecutedStages}/{lc.SkippedStages}";
                 UIRenderer.DrawTextSmall(lightLine, cx, cy, 255, 220, 135);
                 cy += 15;
             }

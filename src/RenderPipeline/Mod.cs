@@ -36,6 +36,7 @@ namespace RenderPipeline
         private WorldSnapshotRing _snapshots;
         private FrameProfiler _profiler;
         private RenderPassHost _passHost;
+        private GpuLightingPass _gpuLightingPass;
         private ProfilerHudPass _hudPass;
 
         private bool _contentReady;
@@ -49,6 +50,9 @@ namespace RenderPipeline
         internal static int MaxFps = 144;
         internal static bool SubPixelCamera = true;
         internal static bool MouseEveryFrame = true;
+        internal static bool GpuLightingEnabled = true;
+        internal static string GpuLightingRate = "60 Hz";
+        internal static int GpuLightingPasses = 3;
         internal static string LightingRefreshRate = "15 Hz (Vanilla)";
         internal static bool CaptureSnapshots = true;
         internal static bool ShowProfilerHud = true;
@@ -71,9 +75,10 @@ namespace RenderPipeline
             _lightingCadence = new LightingCadence();
             _profiler = new FrameProfiler();
             _passHost = new RenderPassHost(_log);
+            _gpuLightingPass = new GpuLightingPass(_log);
             _hudPass = new ProfilerHudPass(_passHost);
 
-            RegisterDefaultMilestone1Passes();
+            RegisterDefaultPasses();
             LoadConfig();
 
             context.RegisterStateProvider(this);
@@ -92,10 +97,10 @@ namespace RenderPipeline
             _log.Info($"[RenderPipeline] Initialized (Mode={Mode}, MaxFps={MaxFps}, Lighting={LightingRefreshRate}, Hud={ShowProfilerHud})");
         }
 
-        private void RegisterDefaultMilestone1Passes()
+        private void RegisterDefaultPasses()
         {
             _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.SkyBackground, "legacy-sky", "Sky & Parallax (Legacy Bridge)"));
-            _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.WorldLighting, "legacy-lighting", "4-Stage Lighting (Cadence Bridge)"));
+            _passHost.RegisterOrReplace(_gpuLightingPass);
             _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.StaticWorldLayers, "legacy-tiles", "World Targets & Tiles (Legacy Bridge)"));
             _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.DynamicEntities, "legacy-entities", "Entities & Particles (Legacy Bridge)"));
             _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.PostProcess, "legacy-postprocess", "Filters & Water Shaders (Legacy Bridge)"));
@@ -111,10 +116,14 @@ namespace RenderPipeline
             MaxFps = _config.MaxFps;
             SubPixelCamera = _config.SubPixelCamera;
             MouseEveryFrame = _config.MouseEveryFrame;
+            GpuLightingEnabled = _config.GpuLighting;
+            GpuLightingRate = _config.GpuLightingRate;
+            GpuLightingPasses = _config.GpuLightingPasses;
             LightingRefreshRate = _config.LightingRefreshRate;
             CaptureSnapshots = _config.CaptureSnapshots;
             ShowProfilerHud = _config.ShowProfilerHud;
 
+            _gpuLightingPass?.Configure(GpuLightingEnabled, GpuLightingPasses, GpuLightingRate);
             _lightingCadence?.Configure(LightingCadence.ParseOption(LightingRefreshRate));
             if (_hudPass != null)
                 _hudPass.IsEnabled = ShowProfilerHud;
@@ -123,7 +132,7 @@ namespace RenderPipeline
         public void OnConfigChanged()
         {
             LoadConfig();
-            _log?.Info($"[RenderPipeline] Config reloaded (Enabled={Enabled}, Mode={Mode}, MaxFps={MaxFps}, Lighting={LightingRefreshRate}, Hud={ShowProfilerHud})");
+            _log?.Info($"[RenderPipeline] Config reloaded (Enabled={Enabled}, Mode={Mode}, MaxFps={MaxFps}, GpuLight={GpuLightingEnabled}/{GpuLightingRate}/{GpuLightingPasses}x, CpuFallback={LightingRefreshRate}, Hud={ShowProfilerHud})");
         }
 
         private void ToggleHud()
@@ -220,12 +229,14 @@ namespace RenderPipeline
         public void OnWorldLoad()
         {
             _snapshots?.Reset();
+            _gpuLightingPass?.ResetWorldState();
             EngineHooks.ResetTransientState();
         }
 
         public void OnWorldUnload()
         {
             _snapshots?.Reset();
+            _gpuLightingPass?.ResetWorldState();
             EngineHooks.ResetTransientState();
         }
 
@@ -251,6 +262,12 @@ namespace RenderPipeline
                 { "mode", Mode },
                 { "maxFps", MaxFps },
                 { "subPixelCamera", SubPixelCamera },
+                { "gpuLightingEnabled", GpuLightingEnabled },
+                { "gpuLightingReady", _gpuLightingPass != null && _gpuLightingPass.IsSolverReady },
+                { "gpuLightingActive", _passHost != null && _passHost.IsStageOverridden(RenderStage.WorldLighting) },
+                { "gpuLightingRate", GpuLightingRate },
+                { "gpuLightingPasses", GpuLightingPasses },
+                { "gpuLightingSolvedFrames", _gpuLightingPass?.SolvedFrames ?? 0L },
                 { "lightingRefreshRate", LightingRefreshRate },
                 { "captureSnapshots", CaptureSnapshots },
                 { "showProfilerHud", ShowProfilerHud },

@@ -567,8 +567,8 @@ namespace RenderPipeline.Patches
             {
                 if (codes[i].opcode == OpCodes.Call &&
                     codes[i].operand is MethodInfo mi &&
-                    mi.Name == nameof(Lighting.LightTiles) &&
-                    mi.DeclaringType == typeof(Lighting))
+                    mi.Name == nameof(Terraria.Lighting.LightTiles) &&
+                    mi.DeclaringType == typeof(Terraria.Lighting))
                 {
                     lightCalls.Add(i);
                 }
@@ -598,13 +598,10 @@ namespace RenderPipeline.Patches
 
         public static void LightTilesGated(Rectangle area)
         {
-            // Future Milestone 2 hook: when a GPU Lighting pass overrides WorldLighting,
-            // skip the CPU four-stage LightingEngine completely and keep renderCount neutral.
+            // When GpuLightingPass overrides WorldLighting, propagation already ran safely at
+            // DoDraw_Prefix (before screenTarget capture) and configured Main.renderCount.
             if (_passHost != null && _passHost.IsStageOverridden(RenderStage.WorldLighting))
-            {
-                Main.renderCount = VanillaNoRenderStage;
                 return;
-            }
 
             if (_clock == null || !_clock.UnlockedTimingActive || _lightingCadence == null || !_lightingCadence.IsEnabled)
             {
@@ -612,7 +609,7 @@ namespace RenderPipeline.Patches
                 return;
             }
 
-            if (Lighting.UsingNewLighting)
+            if (Terraria.Lighting.UsingNewLighting)
             {
                 if (_lightingCadence.Step(Stopwatch.GetTimestamp(), Stopwatch.Frequency, _clock.WasLogicTick))
                 {
@@ -635,7 +632,7 @@ namespace RenderPipeline.Patches
         private static void RunTimedVanillaLighting(Rectangle area)
         {
             long t0 = Stopwatch.GetTimestamp();
-            Lighting.LightTiles(area);
+            Terraria.Lighting.LightTiles(area);
             double us = (Stopwatch.GetTimestamp() - t0) * 1_000_000.0 / Stopwatch.Frequency;
             _profiler?.RecordSectionMicroseconds(ProfileSection.LightingStage, us);
         }
