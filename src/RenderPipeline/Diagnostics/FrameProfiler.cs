@@ -37,6 +37,7 @@ namespace RenderPipeline.Diagnostics
         public float LogicTps { get; private set; }
         public float AvgFrameMs { get; private set; }
         public float OnePercentLowMs { get; private set; }
+        public float PeakFrameMs { get; private set; }
         public int SampleCount => _count;
 
         public void Reset()
@@ -53,6 +54,7 @@ namespace RenderPipeline.Diagnostics
             LogicTps = 0f;
             AvgFrameMs = 0f;
             OnePercentLowMs = 0f;
+            PeakFrameMs = 0f;
         }
 
         public void RecordFrame(double frameMs, bool wasLogicTick)
@@ -117,6 +119,7 @@ namespace RenderPipeline.Diagnostics
             Array.Sort(_scratchSort, 0, _count);
             int p99Index = Math.Min(_count - 1, Math.Max(0, (int)(_count * 0.99)));
             OnePercentLowMs = _scratchSort[p99Index];
+            PeakFrameMs = _scratchSort[_count - 1];
         }
     }
 }

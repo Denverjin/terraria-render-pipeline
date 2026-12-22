@@ -60,7 +60,7 @@ namespace RenderPipeline.Pipeline.Passes
 
             var prof = context.Profiler;
             var clk = context.Clock;
-            string rateLine = $"FPS: {prof.DisplayFps:F1}  TPS: {prof.LogicTps:F1}  Avg: {prof.AvgFrameMs:F2}ms  1%Low: {prof.OnePercentLowMs:F2}ms";
+            string rateLine = $"FPS:{prof.DisplayFps:F0} TPS:{prof.LogicTps:F0} Avg:{prof.AvgFrameMs:F2} 1%:{prof.OnePercentLowMs:F2} Pk:{prof.PeakFrameMs:F1}ms";
             UIRenderer.DrawTextSmall(rateLine, cx, cy, 235, 240, 248);
             cy += 15;
 
@@ -72,7 +72,7 @@ namespace RenderPipeline.Pipeline.Passes
             {
                 var gpuPass = _host.GetPass(RenderStage.WorldLighting) as GpuLightingPass;
                 string gpuLine = gpuPass != null
-                    ? $"Light GPU: {gpuPass.DisplayName}  Solved: {gpuPass.SolvedFrames} ({gpuPass.LastSolveUs:F0}us)"
+                    ? $"Light GPU: {gpuPass.DisplayName}  {gpuPass.LastSolveUs:F0}us  Allocs:{gpuPass.SurfaceAllocationCount}"
                     : "Light GPU: Active";
                 UIRenderer.DrawTextSmall(gpuLine, cx, cy, 125, 245, 175);
                 cy += 15;

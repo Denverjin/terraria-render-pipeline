@@ -131,12 +131,12 @@ namespace RenderPipeline.Lighting
         }
 
         /// <summary>
-        /// Publishes solved GPU light values back into LightingEngine._activeLightMap so
-        /// vanilla TileDrawing / entity draw calls and third-party mods read updated Lighting.GetColor().
+        /// Publishes solved GPU light values back into LightingEngine._activeLightMap using a
+        /// zero-allocation direct transfer from GpuLightSolver.
         /// </summary>
-        public bool CommitSolvedLightMap(Rectangle processedArea, Action<Vector3[], int, int> writeColumnMajorColors)
+        public bool CommitSolvedLightMap(Rectangle processedArea, GpuLightSolver solver)
         {
-            if (!IsBound || writeColumnMajorColors == null)
+            if (!IsBound || solver == null)
                 return false;
 
             var engine = _newEngineField.GetValue(null);
@@ -157,7 +157,7 @@ namespace RenderPipeline.Lighting
             if (activeColors == null || activeColors.Length < width * height)
                 return false;
 
-            writeColumnMajorColors(activeColors, width, height);
+            solver.CopyReadbackToColumnMajor(activeColors, width, height);
             _activeProcessedAreaField.SetValue(engine, processedArea);
             return true;
         }

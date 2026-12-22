@@ -60,6 +60,7 @@ namespace RenderPipeline.Pipeline.Passes
         public int Iterations { get; set; } = 3;
         public long SolvedFrames { get; private set; }
         public double LastSolveUs { get; private set; }
+        public int SurfaceAllocationCount => _solver.SurfaceAllocationCount;
         public RenderTarget2D ActiveLightTexture => _solver.ActiveLightTexture;
         public Rectangle ActiveLightArea => _solver.ActiveLightArea;
         public bool IsSolverReady => _solverReady;
@@ -167,10 +168,9 @@ namespace RenderPipeline.Pipeline.Passes
                         workingMask,
                         processedArea,
                         Iterations,
-                        out var completedArea,
-                        out var writeCompleted))
+                        out var completedArea))
                 {
-                    _bridge.CommitSolvedLightMap(completedArea, writeCompleted);
+                    _bridge.CommitSolvedLightMap(completedArea, _solver);
                     SolvedFrames++;
                     _solveSequence++;
 

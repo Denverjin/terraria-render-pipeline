@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Reflection;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Graphics.PackedVector;
@@ -12,10 +11,9 @@ namespace RenderPipeline.Lighting
     /// <summary>
     /// XNA 4.0 HiDef GPU lighting propagation solver.
     ///
-    /// Uploads per-tile emissive light (row-major) and per-tile RGB attenuation factors,
-    /// executes N horizontal+vertical separable SM 3.0 ping-pong passes (radius 12 per pass),
-    /// exposes the resulting RenderTarget2D directly for future GPU tile shaders, and
-    /// provides zero-stall double-buffered CPU readback for the vanilla Color lighting bridge.
+    /// Uses high-water-mark capacity-pooled textures (aligned up to 32-tile blocks) and a
+    /// triple-buffered upload/readback ring so +/-1 tile camera oscillations never trigger
+    /// VRAM reallocations, managed heap churn, or D3D9 SetData/GetData pipeline stalls.
     /// </summary>
     public sealed class GpuLightSolver : IDisposable
     {
@@ -23,7 +21,9 @@ namespace RenderPipeline.Lighting
         public const float VanillaCutoffThreshold = 0.0185f;
         public const int ShaderStepRadius = 12;
 
-        // When falling back from FP16 HalfVector4 to RGBA8 Color, encode [0, ColorModeLightScale] into [0, 1].
+        private const int RingSlots = 3;
+        private const int CapacityAlign = 32;
+        private const int CapacityPadding = 16;
         private const float ColorModeLightScale = 2.0f;
 
         private readonly ILogger _log;
@@ -33,7 +33,9 @@ namespace RenderPipeline.Lighting
         private EffectTechnique _techV;
         private EffectParameter _paramLightTex;
         private EffectParameter _paramDecayTex;
-        private EffectParameter _paramTexelSize;
+        private EffectParameter _paramPoolTexelSize;
+        private EffectParameter _paramActiveTexelSize;
+        private EffectParameter _paramActiveUvMax;
         private EffectParameter _paramCutoff;
 
         private static readonly VertexPositionTexture[] FullscreenQuad = new[]
@@ -44,17 +46,19 @@ namespace RenderPipeline.Lighting
             new VertexPositionTexture(new Vector3( 1f, -1f, 0f), new Vector2(1f, 1f))
         };
 
-        private int _width;
-        private int _height;
+        private int _capWidth;
+        private int _capHeight;
         private bool _useHalfVector4;
 
-        private Texture2D _emissiveTex;
-        private Texture2D _decayTex;
+        private readonly Texture2D[] _emissiveRing = new Texture2D[RingSlots];
+        private readonly Texture2D[] _decayRing = new Texture2D[RingSlots];
         private RenderTarget2D _pingPongA;
         private RenderTarget2D _pingPongB;
-        private readonly RenderTarget2D[] _readbackRing = new RenderTarget2D[2];
-        private readonly Rectangle[] _ringAreas = new Rectangle[2];
-        private readonly bool[] _ringReady = new bool[2];
+        private readonly RenderTarget2D[] _readbackRing = new RenderTarget2D[RingSlots];
+        private readonly Rectangle[] _ringAreas = new Rectangle[RingSlots];
+        private readonly int[] _ringWidth = new int[RingSlots];
+        private readonly int[] _ringHeight = new int[RingSlots];
+        private readonly bool[] _ringReady = new bool[RingSlots];
         private int _writeSlot;
 
         private HalfVector4[] _uploadHalf;
@@ -62,9 +66,14 @@ namespace RenderPipeline.Lighting
         private Color[] _decayUpload;
         private HalfVector4[] _readbackHalf;
         private Color[] _readbackColor;
+        private int _lastReadbackWidth;
+        private int _lastReadbackHeight;
 
         public bool IsReady => _device != null && !_device.IsDisposed && _effect != null;
         public bool UsingFp16 => _useHalfVector4;
+        public int CapacityWidth => _capWidth;
+        public int CapacityHeight => _capHeight;
+        public int SurfaceAllocationCount { get; private set; }
         public RenderTarget2D ActiveLightTexture { get; private set; }
         public Rectangle ActiveLightArea { get; private set; }
         public string LastError { get; private set; }
@@ -72,6 +81,12 @@ namespace RenderPipeline.Lighting
         public GpuLightSolver(ILogger log = null)
         {
             _log = log;
+        }
+
+        public static int AlignCapacity(int required)
+        {
+            int padded = Math.Max(1, required) + CapacityPadding;
+            return ((padded + CapacityAlign - 1) / CapacityAlign) * CapacityAlign;
         }
 
         public static byte[] LoadEmbeddedShaderBytecode()
@@ -122,11 +137,14 @@ namespace RenderPipeline.Lighting
                 _techV = _effect.Techniques["PropagateVertical"];
                 _paramLightTex = _effect.Parameters["LightTexture"];
                 _paramDecayTex = _effect.Parameters["DecayTexture"];
-                _paramTexelSize = _effect.Parameters["TexelSize"];
+                _paramPoolTexelSize = _effect.Parameters["PoolTexelSize"];
+                _paramActiveTexelSize = _effect.Parameters["ActiveTexelSize"];
+                _paramActiveUvMax = _effect.Parameters["ActiveUvMax"];
                 _paramCutoff = _effect.Parameters["CutoffThreshold"];
 
                 if (_techH == null || _techV == null || _paramLightTex == null || _paramDecayTex == null ||
-                    _paramTexelSize == null || _paramCutoff == null)
+                    _paramPoolTexelSize == null || _paramActiveTexelSize == null || _paramActiveUvMax == null ||
+                    _paramCutoff == null)
                 {
                     LastError = "LightPropagation.fxb is missing required techniques or parameters.";
                     _log?.Error("[GpuLightSolver] " + LastError);
@@ -135,7 +153,8 @@ namespace RenderPipeline.Lighting
                 }
 
                 LastError = null;
-                _log?.Info($"[GpuLightSolver] Initialized XNA HiDef vs_3_0+ps_3_0 light propagation shader ({bytecode.Length} bytes).");
+                SurfaceAllocationCount = 0;
+                _log?.Info($"[GpuLightSolver] Initialized XNA HiDef vs_3_0+ps_3_0 pooled shader ({bytecode.Length} bytes).");
                 return true;
             }
             catch (Exception ex)
@@ -149,17 +168,24 @@ namespace RenderPipeline.Lighting
 
         public void ResetReadbackRing()
         {
-            _ringReady[0] = false;
-            _ringReady[1] = false;
+            for (int i = 0; i < RingSlots; i++)
+            {
+                _ringReady[i] = false;
+                _ringWidth[i] = 0;
+                _ringHeight[i] = 0;
+                _ringAreas[i] = Rectangle.Empty;
+            }
             _writeSlot = 0;
+            _lastReadbackWidth = 0;
+            _lastReadbackHeight = 0;
             ActiveLightTexture = null;
             ActiveLightArea = Rectangle.Empty;
         }
 
         /// <summary>
-        /// Uploads the current scanned LightMap input, runs GPU propagation passes into the
-        /// current ring slot, and produces a CPU readback callback from the completed slot
-        /// (1-frame delayed to avoid D3D9 pipeline stalls; immediate on the very first frame).
+        /// Uploads scanned input into the current upload slot, executes GPU propagation passes
+        /// inside the active viewport of the pooled targets, and performs a zero-allocation
+        /// readback from the oldest completed ring slot (2 frames behind in steady state).
         /// </summary>
         public bool SolveAndReadback(
             LightMap workingMap,
@@ -167,11 +193,9 @@ namespace RenderPipeline.Lighting
             LightMaskMode[] columnMajorMask,
             Rectangle processedArea,
             int iterations,
-            out Rectangle completedArea,
-            out Action<Vector3[], int, int> writeCompletedColors)
+            out Rectangle completedArea)
         {
             completedArea = Rectangle.Empty;
-            writeCompletedColors = null;
 
             if (!IsReady || workingMap == null || columnMajorColors == null || columnMajorMask == null)
                 return false;
@@ -181,144 +205,175 @@ namespace RenderPipeline.Lighting
             if (width <= 0 || height <= 0)
                 return false;
 
-            if (!EnsureSurfaceSize(width, height))
+            if (!EnsureCapacity(width, height))
                 return false;
 
             int clampedIter = Math.Max(1, Math.Min(6, iterations));
-            PackAndUploadInputs(workingMap, columnMajorColors, columnMajorMask, width, height);
+            int slot = _writeSlot;
 
-            int targetSlot = _writeSlot;
-            RenderTarget2D outputTarget = _readbackRing[targetSlot];
-            RunPropagationPasses(outputTarget, width, height, clampedIter);
+            PackAndUploadInputs(workingMap, columnMajorColors, columnMajorMask, width, height, slot);
+            RunPropagationPasses(_emissiveRing[slot], _decayRing[slot], _readbackRing[slot], width, height, clampedIter);
 
-            _ringAreas[targetSlot] = processedArea;
-            _ringReady[targetSlot] = true;
-            ActiveLightTexture = outputTarget;
+            _ringAreas[slot] = processedArea;
+            _ringWidth[slot] = width;
+            _ringHeight[slot] = height;
+            _ringReady[slot] = true;
+            ActiveLightTexture = _readbackRing[slot];
             ActiveLightArea = processedArea;
 
-            int prevSlot = 1 - targetSlot;
-            int readSlot = _ringReady[prevSlot] ? prevSlot : targetSlot;
-            _writeSlot = prevSlot;
+            // Read the oldest completed slot (2 frames old in steady state) to stay ahead of
+            // D3D9's 2-3 frame GPU command queue without stalling. On the very first frame after
+            // reset, read the current slot immediately so the world is never dark for a frame.
+            int oldestSlot = (slot + 1) % RingSlots;
+            int middleSlot = (slot + 2) % RingSlots;
+            int readSlot = _ringReady[oldestSlot] ? oldestSlot : (_ringReady[middleSlot] ? middleSlot : slot);
+            _writeSlot = oldestSlot;
 
-            RenderTarget2D readTarget = _readbackRing[readSlot];
-            completedArea = _ringAreas[readSlot];
+            int readW = _ringWidth[readSlot];
+            int readH = _ringHeight[readSlot];
+            int readCount = readW * readH;
+            Rectangle subRect = new Rectangle(0, 0, readW, readH);
 
             if (_useHalfVector4)
-            {
-                readTarget.GetData(_readbackHalf);
-                HalfVector4[] captured = _readbackHalf;
-                writeCompletedColors = (dstColors, dstW, dstH) =>
-                {
-                    int w = Math.Min(width, dstW);
-                    int h = Math.Min(height, dstH);
-                    for (int y = 0; y < h; y++)
-                    {
-                        int rowBase = y * width;
-                        for (int x = 0; x < w; x++)
-                        {
-                            Vector4 v = captured[rowBase + x].ToVector4();
-                            int colIdx = x * dstH + y;
-                            dstColors[colIdx].X = v.X;
-                            dstColors[colIdx].Y = v.Y;
-                            dstColors[colIdx].Z = v.Z;
-                        }
-                    }
-                };
-            }
+                _readbackRing[readSlot].GetData(0, subRect, _readbackHalf, 0, readCount);
             else
-            {
-                readTarget.GetData(_readbackColor);
-                Color[] captured = _readbackColor;
-                const float inv255Scale = ColorModeLightScale / 255f;
-                writeCompletedColors = (dstColors, dstW, dstH) =>
-                {
-                    int w = Math.Min(width, dstW);
-                    int h = Math.Min(height, dstH);
-                    for (int y = 0; y < h; y++)
-                    {
-                        int rowBase = y * width;
-                        for (int x = 0; x < w; x++)
-                        {
-                            Color c = captured[rowBase + x];
-                            int colIdx = x * dstH + y;
-                            dstColors[colIdx].X = c.R * inv255Scale;
-                            dstColors[colIdx].Y = c.G * inv255Scale;
-                            dstColors[colIdx].Z = c.B * inv255Scale;
-                        }
-                    }
-                };
-            }
+                _readbackRing[readSlot].GetData(0, subRect, _readbackColor, 0, readCount);
 
+            _lastReadbackWidth = readW;
+            _lastReadbackHeight = readH;
+            completedArea = _ringAreas[readSlot];
             return true;
         }
 
-        private bool EnsureSurfaceSize(int width, int height)
+        /// <summary>
+        /// Zero-allocation transfer from the solver's latest row-major readback buffer into
+        /// Terraria's column-major LightMap._colors array.
+        /// </summary>
+        public void CopyReadbackToColumnMajor(Vector3[] dstColors, int dstW, int dstH)
         {
-            if (_width == width && _height == height &&
-                _emissiveTex != null && !_emissiveTex.IsDisposed &&
-                _pingPongA != null && !_pingPongA.IsContentLost &&
-                _pingPongB != null && !_pingPongB.IsContentLost &&
-                _readbackRing[0] != null && !_readbackRing[0].IsContentLost &&
-                _readbackRing[1] != null && !_readbackRing[1].IsContentLost)
+            int srcW = _lastReadbackWidth;
+            int srcH = _lastReadbackHeight;
+            if (srcW <= 0 || srcH <= 0 || dstColors == null)
+                return;
+
+            int w = Math.Min(srcW, dstW);
+            int h = Math.Min(srcH, dstH);
+
+            if (_useHalfVector4)
             {
-                return true;
+                HalfVector4[] buf = _readbackHalf;
+                for (int y = 0; y < h; y++)
+                {
+                    int rowBase = y * srcW;
+                    for (int x = 0; x < w; x++)
+                    {
+                        Vector4 v = buf[rowBase + x].ToVector4();
+                        int colIdx = x * dstH + y;
+                        dstColors[colIdx].X = v.X;
+                        dstColors[colIdx].Y = v.Y;
+                        dstColors[colIdx].Z = v.Z;
+                    }
+                }
             }
+            else
+            {
+                Color[] buf = _readbackColor;
+                const float inv255Scale = ColorModeLightScale / 255f;
+                for (int y = 0; y < h; y++)
+                {
+                    int rowBase = y * srcW;
+                    for (int x = 0; x < w; x++)
+                    {
+                        Color c = buf[rowBase + x];
+                        int colIdx = x * dstH + y;
+                        dstColors[colIdx].X = c.R * inv255Scale;
+                        dstColors[colIdx].Y = c.G * inv255Scale;
+                        dstColors[colIdx].Z = c.B * inv255Scale;
+                    }
+                }
+            }
+        }
+
+        private bool EnsureCapacity(int requiredWidth, int requiredHeight)
+        {
+            if (requiredWidth <= _capWidth && requiredHeight <= _capHeight && AreSurfacesIntact())
+                return true;
+
+            int newCapW = Math.Max(_capWidth, AlignCapacity(requiredWidth));
+            int newCapH = Math.Max(_capHeight, AlignCapacity(requiredHeight));
 
             DisposeSurfaces();
-            _width = width;
-            _height = height;
+            _capWidth = newCapW;
+            _capHeight = newCapH;
 
-            int pixelCount = width * height;
+            int capacityPixels = newCapW * newCapH;
             try
             {
-                // Prefer FP16 HalfVector4 so HDR light values > 1.0 propagate without banding.
-                _useHalfVector4 = TryAllocateLightSurfaces(width, height, SurfaceFormat.HalfVector4);
+                _useHalfVector4 = TryAllocateLightSurfaces(newCapW, newCapH, SurfaceFormat.HalfVector4);
                 if (!_useHalfVector4)
                 {
                     _log?.Warn("[GpuLightSolver] HalfVector4 RT unavailable; falling back to RGBA8 Color (2.0x scaled).");
-                    if (!TryAllocateLightSurfaces(width, height, SurfaceFormat.Color))
+                    if (!TryAllocateLightSurfaces(newCapW, newCapH, SurfaceFormat.Color))
                         return false;
                 }
 
-                _decayTex = new Texture2D(_device, width, height, false, SurfaceFormat.Color);
-                _decayUpload = new Color[pixelCount];
+                for (int i = 0; i < RingSlots; i++)
+                    _decayRing[i] = new Texture2D(_device, newCapW, newCapH, false, SurfaceFormat.Color);
+
+                _decayUpload = new Color[capacityPixels];
                 if (_useHalfVector4)
                 {
-                    _uploadHalf = new HalfVector4[pixelCount];
-                    _readbackHalf = new HalfVector4[pixelCount];
+                    _uploadHalf = new HalfVector4[capacityPixels];
+                    _readbackHalf = new HalfVector4[capacityPixels];
                     _uploadColor = null;
                     _readbackColor = null;
                 }
                 else
                 {
-                    _uploadColor = new Color[pixelCount];
-                    _readbackColor = new Color[pixelCount];
+                    _uploadColor = new Color[capacityPixels];
+                    _readbackColor = new Color[capacityPixels];
                     _uploadHalf = null;
                     _readbackHalf = null;
                 }
 
                 ResetReadbackRing();
-                _log?.Info($"[GpuLightSolver] Allocated {width}x{height} surfaces (format={(_useHalfVector4 ? "HalfVector4" : "Color")}).");
+                SurfaceAllocationCount++;
+                _log?.Info($"[GpuLightSolver] Allocated pooled {newCapW}x{newCapH} surfaces for {requiredWidth}x{requiredHeight} (format={(_useHalfVector4 ? "HalfVector4" : "Color")}, ring={RingSlots}, allocs={SurfaceAllocationCount}).");
                 return true;
             }
             catch (Exception ex)
             {
                 LastError = ex.Message;
-                _log?.Error($"[GpuLightSolver] Failed to allocate {width}x{height} GPU lighting surfaces: {ex.Message}");
+                _log?.Error($"[GpuLightSolver] Failed to allocate {newCapW}x{newCapH} pooled GPU surfaces: {ex.Message}");
                 DisposeSurfaces();
                 return false;
             }
+        }
+
+        private bool AreSurfacesIntact()
+        {
+            if (_pingPongA == null || _pingPongA.IsDisposed || _pingPongA.IsContentLost) return false;
+            if (_pingPongB == null || _pingPongB.IsDisposed || _pingPongB.IsContentLost) return false;
+            for (int i = 0; i < RingSlots; i++)
+            {
+                if (_emissiveRing[i] == null || _emissiveRing[i].IsDisposed) return false;
+                if (_decayRing[i] == null || _decayRing[i].IsDisposed) return false;
+                if (_readbackRing[i] == null || _readbackRing[i].IsDisposed || _readbackRing[i].IsContentLost) return false;
+            }
+            return true;
         }
 
         private bool TryAllocateLightSurfaces(int width, int height, SurfaceFormat format)
         {
             try
             {
-                _emissiveTex = new Texture2D(_device, width, height, false, format);
+                for (int i = 0; i < RingSlots; i++)
+                {
+                    _emissiveRing[i] = new Texture2D(_device, width, height, false, format);
+                    _readbackRing[i] = new RenderTarget2D(_device, width, height, false, format, DepthFormat.None, 0, RenderTargetUsage.PreserveContents);
+                }
                 _pingPongA = new RenderTarget2D(_device, width, height, false, format, DepthFormat.None, 0, RenderTargetUsage.DiscardContents);
                 _pingPongB = new RenderTarget2D(_device, width, height, false, format, DepthFormat.None, 0, RenderTargetUsage.DiscardContents);
-                _readbackRing[0] = new RenderTarget2D(_device, width, height, false, format, DepthFormat.None, 0, RenderTargetUsage.PreserveContents);
-                _readbackRing[1] = new RenderTarget2D(_device, width, height, false, format, DepthFormat.None, 0, RenderTargetUsage.PreserveContents);
                 return true;
             }
             catch
@@ -333,7 +388,8 @@ namespace RenderPipeline.Lighting
             Vector3[] colColors,
             LightMaskMode[] colMask,
             int width,
-            int height)
+            int height,
+            int slot)
         {
             Color decayAir = PackDecayColor(map.LightDecayThroughAir, map.LightDecayThroughAir, map.LightDecayThroughAir);
             Color decaySolid = PackDecayColor(map.LightDecayThroughSolid, map.LightDecayThroughSolid, map.LightDecayThroughSolid);
@@ -341,7 +397,10 @@ namespace RenderPipeline.Lighting
             Color decayWater = PackDecayColor(map.LightDecayThroughWater.X, map.LightDecayThroughWater.Y, map.LightDecayThroughWater.Z);
             Color decayHoney = PackDecayColor(map.LightDecayThroughHoney.X, map.LightDecayThroughHoney.Y, map.LightDecayThroughHoney.Z);
 
-            // LightMap stores tiles in column-major order (x * height + y); GPU textures are row-major (y * width + x).
+            int pixelCount = width * height;
+            Rectangle subRect = new Rectangle(0, 0, width, height);
+
+            // Pack tightly into the first width*height elements and upload only the active sub-rectangle.
             if (_useHalfVector4)
             {
                 for (int x = 0; x < width; x++)
@@ -356,7 +415,7 @@ namespace RenderPipeline.Lighting
                         _decayUpload[dstIdx] = SelectDecay(colMask[srcIdx], decayAir, decaySolid, decayCracked, decayWater, decayHoney);
                     }
                 }
-                _emissiveTex.SetData(_uploadHalf);
+                _emissiveRing[slot].SetData(0, subRect, _uploadHalf, 0, pixelCount);
             }
             else
             {
@@ -377,13 +436,19 @@ namespace RenderPipeline.Lighting
                         _decayUpload[dstIdx] = SelectDecay(colMask[srcIdx], decayAir, decaySolid, decayCracked, decayWater, decayHoney);
                     }
                 }
-                _emissiveTex.SetData(_uploadColor);
+                _emissiveRing[slot].SetData(0, subRect, _uploadColor, 0, pixelCount);
             }
 
-            _decayTex.SetData(_decayUpload);
+            _decayRing[slot].SetData(0, subRect, _decayUpload, 0, pixelCount);
         }
 
-        private void RunPropagationPasses(RenderTarget2D finalTarget, int width, int height, int iterations)
+        private void RunPropagationPasses(
+            Texture2D emissiveTex,
+            Texture2D decayTex,
+            RenderTarget2D finalTarget,
+            int activeWidth,
+            int activeHeight,
+            int iterations)
         {
             RenderTargetBinding[] prevTargets = _device.GetRenderTargets();
             Viewport prevViewport = _device.Viewport;
@@ -391,30 +456,34 @@ namespace RenderPipeline.Lighting
             DepthStencilState prevDepth = _device.DepthStencilState;
             RasterizerState prevRaster = _device.RasterizerState;
 
+            Viewport activeViewport = new Viewport(0, 0, activeWidth, activeHeight);
+
             try
             {
                 _device.BlendState = BlendState.Opaque;
                 _device.DepthStencilState = DepthStencilState.None;
                 _device.RasterizerState = RasterizerState.CullNone;
 
-                _paramTexelSize.SetValue(new Vector2(1f / width, 1f / height));
+                _paramPoolTexelSize.SetValue(new Vector2(1f / _capWidth, 1f / _capHeight));
+                _paramActiveTexelSize.SetValue(new Vector2(1f / activeWidth, 1f / activeHeight));
+                _paramActiveUvMax.SetValue(new Vector2((float)activeWidth / _capWidth, (float)activeHeight / _capHeight));
                 _paramCutoff.SetValue(_useHalfVector4 ? VanillaCutoffThreshold : VanillaCutoffThreshold / ColorModeLightScale);
-                _paramDecayTex.SetValue(_decayTex);
+                _paramDecayTex.SetValue(decayTex);
 
-                Texture2D currentSource = _emissiveTex;
+                Texture2D currentSource = emissiveTex;
 
                 for (int iter = 0; iter < iterations; iter++)
                 {
-                    // Horizontal pass: currentSource -> _pingPongA
                     _device.SetRenderTarget(_pingPongA);
+                    _device.Viewport = activeViewport;
                     _paramLightTex.SetValue(currentSource);
                     _effect.CurrentTechnique = _techH;
                     _effect.CurrentTechnique.Passes[0].Apply();
                     _device.DrawUserPrimitives(PrimitiveType.TriangleStrip, FullscreenQuad, 0, 2);
 
-                    // Vertical pass: _pingPongA -> finalTarget on last iteration, otherwise _pingPongB
                     RenderTarget2D vTarget = (iter == iterations - 1) ? finalTarget : _pingPongB;
                     _device.SetRenderTarget(vTarget);
+                    _device.Viewport = activeViewport;
                     _paramLightTex.SetValue(_pingPongA);
                     _effect.CurrentTechnique = _techV;
                     _effect.CurrentTechnique.Passes[0].Apply();
@@ -438,8 +507,7 @@ namespace RenderPipeline.Lighting
         }
 
         /// <summary>
-        /// Exact CPU mirror of LightPropagation.fx used by automated verification tests to validate
-        /// numerical parity, solid-wall occlusion, and corner propagation without a live GPU context.
+        /// Exact CPU mirror of LightPropagation.fx used by automated verification tests.
         /// </summary>
         public static Vector3[] ReferenceCpuPropagate(
             Vector3[] rowMajorLight,
@@ -455,7 +523,6 @@ namespace RenderPipeline.Lighting
 
             for (int iter = 0; iter < iterations; iter++)
             {
-                // Horizontal
                 for (int y = 0; y < height; y++)
                 {
                     int row = y * width;
@@ -481,7 +548,6 @@ namespace RenderPipeline.Lighting
                     }
                 }
 
-                // Vertical
                 for (int y = 0; y < height; y++)
                 {
                     for (int x = 0; x < width; x++)
@@ -546,14 +612,16 @@ namespace RenderPipeline.Lighting
 
         private void DisposeSurfaces()
         {
-            _emissiveTex?.Dispose(); _emissiveTex = null;
-            _decayTex?.Dispose(); _decayTex = null;
+            for (int i = 0; i < RingSlots; i++)
+            {
+                _emissiveRing[i]?.Dispose(); _emissiveRing[i] = null;
+                _decayRing[i]?.Dispose(); _decayRing[i] = null;
+                _readbackRing[i]?.Dispose(); _readbackRing[i] = null;
+            }
             _pingPongA?.Dispose(); _pingPongA = null;
             _pingPongB?.Dispose(); _pingPongB = null;
-            _readbackRing[0]?.Dispose(); _readbackRing[0] = null;
-            _readbackRing[1]?.Dispose(); _readbackRing[1] = null;
-            _width = 0;
-            _height = 0;
+            _capWidth = 0;
+            _capHeight = 0;
             ResetReadbackRing();
         }
 
@@ -565,7 +633,9 @@ namespace RenderPipeline.Lighting
             _techV = null;
             _paramLightTex = null;
             _paramDecayTex = null;
-            _paramTexelSize = null;
+            _paramPoolTexelSize = null;
+            _paramActiveTexelSize = null;
+            _paramActiveUvMax = null;
             _paramCutoff = null;
             _device = null;
         }

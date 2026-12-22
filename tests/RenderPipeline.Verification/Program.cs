@@ -250,7 +250,13 @@ namespace RenderPipeline.Verification
                 Vector3 gDark = solvedGpu[58 * w + 58];
                 Assert(gDark == Vector3.Zero, $"Deep cave stays cleanly zeroed after cutoff ({gDark})");
 
-                // 6) Safe fallback check: GpuLightingPass without attached GraphicsDevice does not override vanilla
+                // 6) High-water-mark capacity pool alignment check (+/-1 tile jitter must map to same pool size)
+                int cap178 = GpuLightSolver.AlignCapacity(178);
+                int cap179 = GpuLightSolver.AlignCapacity(179);
+                Assert(cap178 == cap179 && cap178 >= 179 + 16 && cap178 % 32 == 0,
+                    $"High-water-mark pool stabilizes 178/179 jitter to fixed capacity {cap178}");
+
+                // 7) Safe fallback check: GpuLightingPass without attached GraphicsDevice does not override vanilla
                 var unattachedGpuPass = new GpuLightingPass();
                 Assert(!unattachedGpuPass.OverridesVanilla, "Unattached GpuLightingPass falls back cleanly to CPU lighting");
 

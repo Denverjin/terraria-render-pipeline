@@ -1,8 +1,9 @@
 // Terraria Render Pipeline - Milestone 2 GPU Light Propagation Shader (XNA 4.0 HiDef / SM 3.0)
 //
-// Provides matched vs_3_0 + ps_3_0 shaders (XNA 4.0 D3D9 forbids mixing SpriteBatch's
-// built-in vs_2_0 with ps_3_0) and compensates for D3D9 half-pixel rasterizer offset in
-// the vertex shader so texel centers align with zero drift across ping-pong passes.
+// Supports high-water-mark pooled textures: Viewport is set to (0, 0, activeW, activeH)
+// while textures remain fixed at capacity (capW, capH). ActiveUvMax = (activeW/capW, activeH/capH)
+// maps the active viewport cleanly onto exact texel centers with zero ping-pong drift and
+// zero VRAM reallocations when Terraria's tile area fluctuates by +/-1 tile during camera motion.
 
 texture LightTexture;
 sampler2D LightSampler = sampler_state
@@ -26,7 +27,9 @@ sampler2D DecaySampler = sampler_state
     AddressV = Clamp;
 };
 
-float2 TexelSize;
+float2 PoolTexelSize;    // (1 / capWidth, 1 / capHeight)
+float2 ActiveTexelSize;  // (1 / activeWidth, 1 / activeHeight)
+float2 ActiveUvMax;      // (activeWidth / capWidth, activeHeight / capHeight)
 float CutoffThreshold;
 
 static const int STEP_RADIUS = 12;
@@ -46,10 +49,10 @@ struct VSOutput
 VSOutput VS_FullscreenQuad(VSInput input)
 {
     VSOutput output;
-    // Compensate D3D9 (-0.5, -0.5) pixel-center convention so pixel (x, y) samples
-    // exact texel center ((x + 0.5) / W, (y + 0.5) / H) with zero ping-pong drift.
-    output.Position = float4(input.Position.x - TexelSize.x, input.Position.y + TexelSize.y, 0.0, 1.0);
-    output.TexCoord = input.TexCoord;
+    // Compensate D3D9 (-0.5, -0.5) pixel-center convention across the active viewport (activeW x activeH)
+    // and scale UV into the active sub-rectangle [0, ActiveUvMax] of the pooled surface.
+    output.Position = float4(input.Position.x - ActiveTexelSize.x, input.Position.y + ActiveTexelSize.y, 0.0, 1.0);
+    output.TexCoord = input.TexCoord * ActiveUvMax;
     return output;
 }
 
@@ -65,9 +68,9 @@ float4 PropagateAxis(float2 uv, float2 stepDelta)
         float2 uvNeg = uv - stepDelta * i;
         float2 uvPos = uv + stepDelta * i;
 
-        // Zero transmission outside [0, 1] bounds so clamp-to-edge cannot bleed border light inward.
-        float inNeg = step(0.0, uvNeg.x) * step(uvNeg.x, 1.0) * step(0.0, uvNeg.y) * step(uvNeg.y, 1.0);
-        float inPos = step(0.0, uvPos.x) * step(uvPos.x, 1.0) * step(0.0, uvPos.y) * step(uvPos.y, 1.0);
+        // Strictly clip to the active sub-rectangle [0, ActiveUvMax] so unused pool padding never bleeds in.
+        float inNeg = step(0.0, uvNeg.x) * step(uvNeg.x, ActiveUvMax.x) * step(0.0, uvNeg.y) * step(uvNeg.y, ActiveUvMax.y);
+        float inPos = step(0.0, uvPos.x) * step(uvPos.x, ActiveUvMax.x) * step(0.0, uvPos.y) * step(uvPos.y, ActiveUvMax.y);
 
         float3 dNeg = tex2D(DecaySampler, uvNeg).rgb * inNeg;
         float3 dPos = tex2D(DecaySampler, uvPos).rgb * inPos;
@@ -87,12 +90,12 @@ float4 PropagateAxis(float2 uv, float2 stepDelta)
 
 float4 PS_PropagateHorizontal(VSOutput input) : COLOR0
 {
-    return PropagateAxis(input.TexCoord, float2(TexelSize.x, 0.0));
+    return PropagateAxis(input.TexCoord, float2(PoolTexelSize.x, 0.0));
 }
 
 float4 PS_PropagateVertical(VSOutput input) : COLOR0
 {
-    return PropagateAxis(input.TexCoord, float2(0.0, TexelSize.y));
+    return PropagateAxis(input.TexCoord, float2(0.0, PoolTexelSize.y));
 }
 
 technique PropagateHorizontal
