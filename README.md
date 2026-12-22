@@ -1,56 +1,107 @@
 # Terraria Render Pipeline
 
-Independent decoupled rendering layer for vanilla Steam Terraria (1.4.6.x, XNA 4.0 `HiDef`), packaged as a standalone `TerrariaModder` plugin (`id: render-pipeline`, `incompatible_with: ["fps-unlocked"]`).
+面向原版 Steam Terraria（1.4.6.x，XNA 4.0 `HiDef`）的独立渲染管线模组，基于 `TerrariaModder` 插件体系构建。
 
-## Architecture Overview
+本项目致力于在保持游戏 60 Hz 固定逻辑仿真、联机同步与原版机制完全不变的前提下，将显示渲染从逻辑循环中解耦，以**只读双缓冲快照**与**可插拔渲染通道（`IRenderPass`）**为核心架构，替代传统的实体字段原地篡改式高刷补丁。
 
+## 核心能力
+
+- **高精度帧率解耦**：脱离原版垂直同步锁定，提供 `VSync (Vanilla)`、`Capped`（`Stopwatch` 休眠与自旋混合限帧，30 至 1000 FPS）以及 `Uncapped` 三种模式；逻辑更新严格维持 60 Hz，同时在每显示帧实时计算插值系数 `Alpha`。
+- **零分配双缓冲世界快照**：在每个 60 Hz 逻辑帧结束时，将玩家、NPC、弹幕、掉落物、血块和粒子的状态采集至扁平化值类型结构体数组（`Previous` 与 `Current` 双缓冲）。渲染层只读取快照而不修改游戏仿真字段，并内置槽位代数（`Generation`）追踪与 256 像素瞬移阈值，避免对象池复用或传送造成拖影。
+- **四阶段光照节流与错峰**：通过精准 IL 重定向仅拦截 `Main.DoDraw` 中的常规每帧光照调用，完整保留 `renderNow` 强制双步光照。在默认 `Color` 光照模式下，按固定速率调度四阶段 `LightingEngine` 并在逻辑帧上自动顺延一帧，将逻辑更新、光照阶段与 `RenderToTargets` 离屏层重绘错开至不同显示帧；跳过光照的显示帧会将 `Main.renderCount` 置为 `99`，避免离屏缓存被重复重绘。对 `White`、`Retro`、`Trippy` 等旧版 `LegacyLighting` 模式则保留原有游标逻辑，不篡改 `Main.renderCount`。
+- **可插拔渲染管线宿主**：内置按 `RenderStage` 排序的 `RenderPassHost`，支持对单个渲染阶段执行热替换并统计各通道的微秒级耗时。当前默认通过原版桥接通道运行，为后续按阶段接入原生 GPU 渲染通道提供统一边界。
+- **输入与呈现隔离**：支持亚像素相机坐标、渲染帧高频鼠标采样、相机修改器节流、绘制期动画计数器门控，以及显卡设备重置后的离屏目标安全重建。
+- **实时性能诊断 HUD**：默认按 `F8` 开关，实时展示图形配置文件（`HiDef` / `Reach`）、呈现间隔、显示 FPS、60 Hz 逻辑 TPS、平均帧时间、1% Low 帧时间、最近 240 帧帧时间分布图、分段微秒耗时、快照实体计数以及各渲染通道状态。
+
+## 架构概览
+
+```text
+60 Hz 逻辑帧 (Main.DoUpdate)
+   └─► WorldSnapshotRing（只读双缓冲结构体快照：Previous / Current）
+          └─► RenderFrameContext（Alpha、相机坐标、GraphicsDevice、SpriteBatch、Profiler）
+                 └─► RenderPassHost（按 RenderStage 排序的可插拔通道宿主）
+                        ├─ SkyBackground      天空与视差背景
+                        ├─ WorldLighting      世界光照（当前为四阶段节流错峰桥接）
+                        ├─ StaticWorldLayers  静态地形、背景墙与水体缓存
+                        ├─ DynamicEntities    玩家、NPC、弹幕、物品与粒子
+                        ├─ PostProcess        屏幕滤镜与后处理
+                        ├─ InterfaceAndCursor 界面与高频鼠标光标
+                        └─ ProfilerHud        实时性能诊断浮层
 ```
-60 Hz Simulation (Main.DoUpdate)
-   └─► WorldSnapshotRing (Double-buffered, zero-allocation struct snapshots: Prev / Curr)
-          └─► RenderFrameContext (Alpha, Camera, GraphicsDevice, SpriteBatch, Profiler)
-                 └─► RenderPassHost (Stage-ordered pluggable IRenderPass slots)
-                        ├─ [0] SkyBackground      (Milestone 1: Legacy Bridge)
-                        ├─ [1] WorldLighting      (Milestone 1: 4-Stage Cadence Bridge -> Milestone 2: GPU Ping-Pong Shader)
-                        ├─ [2] StaticWorldLayers  (Milestone 1: Legacy Bridge -> Milestone 3: Chunked GPU Tile Mesh)
-                        ├─ [3] DynamicEntities    (Milestone 1: Legacy Bridge -> Milestone 4: GPU Vertex-Interpolated Instancing)
-                        ├─ [4] PostProcess        (Milestone 1: Legacy Bridge -> Milestone 5: Pixel-Art AA / Bloom)
-                        ├─ [6] InterfaceAndCursor (High-rate mouse & UI isolation)
-                        └─ [7] ProfilerHud        (Native HUD: FPS, TPS, 1% Low, 240-frame graph, pass timings)
-```
 
-## Milestone Roadmap
+## 目录结构
 
-- **Milestone 1 (Implemented — Skeleton)**:
-  - High-precision display pacing (`FrameClock`) decoupled from Terraria's fixed 60 Hz logic accumulator.
-  - Zero-allocation dual-buffered snapshot ring (`WorldSnapshotRing`) with per-slot generation tracking and teleport guards, never mutating simulation fields.
-  - Stage-ordered `RenderPassHost` with hot-swappable `IRenderPass` slots and microsecond per-pass telemetry.
-  - Minimal `EngineHooks` Harmony boundary (VSync intercept, `SuppressDraw` unlock, four-stage Color lighting cadence transpiler, sub-pixel camera transpiler, draw-side animation gating, responsive mouse, render-target recovery).
-  - Real-time `ProfilerHudPass` (`F8` toggle) showing display FPS, 60 Hz TPS, 1% low frame time, 240-frame histogram, active pass backends, and snapshot entity counts.
-- **Milestone 2**: Replace `WorldLighting` slot with an XNA 4.0 `HiDef` GPU Ping-Pong lighting propagation shader.
-- **Milestone 3**: Replace `StaticWorldLayers` slot with fixed-coordinate dirty-tracked GPU tile/wall chunk meshes.
-- **Milestone 4**: Replace `DynamicEntities` slot with GPU vertex-interpolated instanced rendering for Dust/Gore/Items/Projectiles/NPCs plus an entity-bound command replay bridge for complex players/bosses/dyes.
-- **Milestone 5**: Optional modern post-processing (Pixel-Art AA scaling, HDR Bloom, smooth liquid visuals).
+| 路径 | 职责 |
+| --- | --- |
+| `src/RenderPipeline/Mod.cs` | `TerrariaModder` 入口、服务装配、配置热重载与模组生命周期管理 |
+| `src/RenderPipeline/Config/` | `F6` 模组菜单配置定义（`RenderPipelineConfig`） |
+| `src/RenderPipeline/Timing/` | 高精度帧时钟（`FrameClock`）与四阶段光照调度器（`LightingCadence`） |
+| `src/RenderPipeline/Snapshot/` | 扁平化实体快照结构与双缓冲采集环（`WorldSnapshotRing`） |
+| `src/RenderPipeline/Pipeline/` | `RenderStage`、`RenderFrameContext`、`IRenderPass`、`RenderPassHost` 及内置通道 |
+| `src/RenderPipeline/Patches/` | 最小化 Harmony 引擎接入层（`EngineHooks`） |
+| `src/RenderPipeline/Diagnostics/` | 零 GC 240 帧环形性能剖析器（`FrameProfiler`） |
+| `tests/RenderPipeline.Verification/` | 单元测试与基于真实 `Terraria.exe` 的 Harmony IL 注入验证程序 |
 
-## Standalone Build & Verification
+## 构建与验证
 
-Place local binary references (gitignored) into `refs/`:
-- `refs/TerrariaModder.Core.dll` (from TerrariaModder Core 0.4.4+)
-- `refs/0Harmony.dll` (from TerrariaModder Core `deps/`)
-- `refs/Terraria.exe` (optional; falls back to Steam's default install directory automatically)
+### 环境要求
 
-Build the ready-to-install mod folder (`dist/render-pipeline/`):
+- Windows（已安装原版 Steam Terraria 1.4.6.x 与 XNA Framework 4.0）
+- .NET 8 SDK（项目通过 `Directory.Build.props` 自动还原 `Microsoft.NETFramework.ReferenceAssemblies.net48`，无需额外安装 .NET Framework 4.8 Developer Pack）
+- `TerrariaModder Core` 0.4.0 及以上版本的运行时程序集
+
+### 准备本地编译引用
+
+将以下二进制文件放入仓库根目录的 `refs/` 文件夹（该目录已在 `.gitignore` 中忽略，不会进入版本库）：
+
+- `refs/TerrariaModder.Core.dll`（来自 `TerrariaModder/core/`）
+- `refs/0Harmony.dll`（来自 `TerrariaModder/core/deps/`）
+- `refs/Terraria.exe`（可选；若未放置，`Directory.Build.props` 会自动查找 Steam 默认安装目录 `C:\Program Files (x86)\Steam\steamapps\common\Terraria\Terraria.exe`）
+
+### 编译成品包
+
 ```powershell
 dotnet build src/RenderPipeline/RenderPipeline.csproj -c Release
 ```
 
-Run the built-in unit & real `Terraria.exe` Harmony JIT verification suite:
+构建产物会自动输出到 `dist/render-pipeline/`，其中包含可直接安装的 `RenderPipeline.dll`、`manifest.json` 与本说明文件。
+
+### 运行自动化验证
+
 ```powershell
 dotnet run --project tests/RenderPipeline.Verification/RenderPipeline.Verification.csproj -c Release
 ```
 
-## Deployment & Controls
+验证套件会依次校验 `manifest.json` 解析结果、`FrameClock` 与 `LightingCadence` 调度精度、`WorldSnapshotRing` 的槽位代数与瞬移保护、`RenderPassHost` 热替换行为，并直接加载本机 `Terraria.exe` 执行全部 Harmony 补丁的动态编译与卸载测试。
 
-1. Install TerrariaModder Core (`0.4.4+`) into your Steam Terraria folder.
-2. Copy `dist/render-pipeline/` into `<Terraria>/TerrariaModder/mods/render-pipeline/` (remove or disable `fps-unlocked`).
-3. Launch via `TerrariaInjector.exe`.
-4. Press `F6` for Mod Menu settings and `F8` to toggle the real-time Render Pipeline Profiler HUD.
+## 安装与使用
+
+1. 在 Steam Terraria 目录中安装 `TerrariaModder Core`（0.4.4 或更高版本）。
+2. 将构建生成的 `dist/render-pipeline/` 文件夹复制到 `<Terraria>\TerrariaModder\mods\render-pipeline\`。
+3. 本模组在 `manifest.json` 中声明了与 `fps-unlocked` 互斥（`incompatible_with`），安装前请移除或禁用 `fps-unlocked`。
+4. 通过 `TerrariaInjector.exe` 启动游戏（多人联机下标记为 `client-only`，仅影响本地客户端渲染）。
+
+### 快捷键与配置项
+
+- **`F6`**：打开 `TerrariaModder` 模组菜单调整配置，所有选项支持局内实时生效。
+- **`F8`**：一键显示或隐藏性能诊断 HUD。
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `Enabled` | `true` | 启用或停用渲染管线（关闭后自动卸载补丁并恢复原版节奏） |
+| `Frame Rate Mode` | `Capped` | 帧率模式：`VSync (Vanilla)`、`Capped`、`Uncapped` |
+| `Max FPS (Capped)` | `144` | `Capped` 模式下的目标帧率上限（30 至 1000） |
+| `Sub-Pixel Camera` | `true` | 解锁帧率时放开相机亚像素坐标，关闭则保持整数像素对齐 |
+| `Responsive Mouse` | `true` | 窗口处于前台时在每个显示帧采样硬件鼠标坐标 |
+| `Lighting Refresh` | `15 Hz (Vanilla)` | `Color` 模式四阶段光照每秒完整刷新次数：`15 Hz (Vanilla)`、`30 Hz`、`60 Hz`、`Every Frame` |
+| `Capture World Snapshots` | `true` | 在每个 60 Hz 逻辑帧采集只读双缓冲世界快照 |
+| `Show Profiler HUD` | `true` | 是否显示实时性能诊断 HUD |
+
+## 后续演进方向
+
+当前版本已完成基础管线、双缓冲快照、副作用隔离、光照节流错峰与诊断 HUD。后续计划基于现有的 `IRenderPass` 槽位逐步接入原生 GPU 实现：
+
+- **GPU 实时光照通道**：以 XNA 4.0 `HiDef` Ping-Pong 着色器替换 CPU 四阶段光照计算。
+- **世界分块地形网格**：以固定世界坐标的脏块增量顶点缓冲替代 `WorldSceneLayerTarget` 全屏重绘。
+- **GPU 顶点插值合批与桥接重放**：由显卡直接消费双缓冲快照完成高频实体与粒子插值，并通过命令流录制兼容复杂角色与模组自定义绘制。
+- **现代像素画后处理**：按需扩展像素艺术缩放抗锯齿与轻量泛光效果。
