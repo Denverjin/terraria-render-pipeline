@@ -28,12 +28,21 @@ namespace RenderPipeline.Lighting
 
         private readonly ILogger _log;
         private GraphicsDevice _device;
-        private SpriteBatch _quadBatch;
         private Effect _effect;
         private EffectTechnique _techH;
         private EffectTechnique _techV;
+        private EffectParameter _paramLightTex;
+        private EffectParameter _paramDecayTex;
         private EffectParameter _paramTexelSize;
         private EffectParameter _paramCutoff;
+
+        private static readonly VertexPositionTexture[] FullscreenQuad = new[]
+        {
+            new VertexPositionTexture(new Vector3(-1f,  1f, 0f), new Vector2(0f, 0f)),
+            new VertexPositionTexture(new Vector3( 1f,  1f, 0f), new Vector2(1f, 0f)),
+            new VertexPositionTexture(new Vector3(-1f, -1f, 0f), new Vector2(0f, 1f)),
+            new VertexPositionTexture(new Vector3( 1f, -1f, 0f), new Vector2(1f, 1f))
+        };
 
         private int _width;
         private int _height;
@@ -54,7 +63,7 @@ namespace RenderPipeline.Lighting
         private HalfVector4[] _readbackHalf;
         private Color[] _readbackColor;
 
-        public bool IsReady => _device != null && !_device.IsDisposed && _effect != null && _quadBatch != null;
+        public bool IsReady => _device != null && !_device.IsDisposed && _effect != null;
         public bool UsingFp16 => _useHalfVector4;
         public RenderTarget2D ActiveLightTexture { get; private set; }
         public Rectangle ActiveLightArea { get; private set; }
@@ -108,14 +117,16 @@ namespace RenderPipeline.Lighting
                 }
 
                 _device = device;
-                _quadBatch = new SpriteBatch(device);
                 _effect = new Effect(device, bytecode);
                 _techH = _effect.Techniques["PropagateHorizontal"];
                 _techV = _effect.Techniques["PropagateVertical"];
+                _paramLightTex = _effect.Parameters["LightTexture"];
+                _paramDecayTex = _effect.Parameters["DecayTexture"];
                 _paramTexelSize = _effect.Parameters["TexelSize"];
                 _paramCutoff = _effect.Parameters["CutoffThreshold"];
 
-                if (_techH == null || _techV == null || _paramTexelSize == null || _paramCutoff == null)
+                if (_techH == null || _techV == null || _paramLightTex == null || _paramDecayTex == null ||
+                    _paramTexelSize == null || _paramCutoff == null)
                 {
                     LastError = "LightPropagation.fxb is missing required techniques or parameters.";
                     _log?.Error("[GpuLightSolver] " + LastError);
@@ -124,7 +135,7 @@ namespace RenderPipeline.Lighting
                 }
 
                 LastError = null;
-                _log?.Info($"[GpuLightSolver] Initialized XNA HiDef light propagation shader ({bytecode.Length} bytes).");
+                _log?.Info($"[GpuLightSolver] Initialized XNA HiDef vs_3_0+ps_3_0 light propagation shader ({bytecode.Length} bytes).");
                 return true;
             }
             catch (Exception ex)
@@ -376,43 +387,53 @@ namespace RenderPipeline.Lighting
         {
             RenderTargetBinding[] prevTargets = _device.GetRenderTargets();
             Viewport prevViewport = _device.Viewport;
+            BlendState prevBlend = _device.BlendState;
+            DepthStencilState prevDepth = _device.DepthStencilState;
+            RasterizerState prevRaster = _device.RasterizerState;
 
             try
             {
+                _device.BlendState = BlendState.Opaque;
+                _device.DepthStencilState = DepthStencilState.None;
+                _device.RasterizerState = RasterizerState.CullNone;
+
                 _paramTexelSize.SetValue(new Vector2(1f / width, 1f / height));
                 _paramCutoff.SetValue(_useHalfVector4 ? VanillaCutoffThreshold : VanillaCutoffThreshold / ColorModeLightScale);
-
-                _device.Textures[1] = _decayTex;
-                _device.SamplerStates[1] = SamplerState.PointClamp;
+                _paramDecayTex.SetValue(_decayTex);
 
                 Texture2D currentSource = _emissiveTex;
-                Rectangle fullRect = new Rectangle(0, 0, width, height);
 
                 for (int iter = 0; iter < iterations; iter++)
                 {
                     // Horizontal pass: currentSource -> _pingPongA
                     _device.SetRenderTarget(_pingPongA);
+                    _paramLightTex.SetValue(currentSource);
                     _effect.CurrentTechnique = _techH;
-                    _quadBatch.Begin(SpriteSortMode.Immediate, BlendState.Opaque, SamplerState.PointClamp, DepthStencilState.None, RasterizerState.CullNone, _effect);
-                    _quadBatch.Draw(currentSource, fullRect, Color.White);
-                    _quadBatch.End();
+                    _effect.CurrentTechnique.Passes[0].Apply();
+                    _device.DrawUserPrimitives(PrimitiveType.TriangleStrip, FullscreenQuad, 0, 2);
 
                     // Vertical pass: _pingPongA -> finalTarget on last iteration, otherwise _pingPongB
                     RenderTarget2D vTarget = (iter == iterations - 1) ? finalTarget : _pingPongB;
                     _device.SetRenderTarget(vTarget);
+                    _paramLightTex.SetValue(_pingPongA);
                     _effect.CurrentTechnique = _techV;
-                    _quadBatch.Begin(SpriteSortMode.Immediate, BlendState.Opaque, SamplerState.PointClamp, DepthStencilState.None, RasterizerState.CullNone, _effect);
-                    _quadBatch.Draw(_pingPongA, fullRect, Color.White);
-                    _quadBatch.End();
+                    _effect.CurrentTechnique.Passes[0].Apply();
+                    _device.DrawUserPrimitives(PrimitiveType.TriangleStrip, FullscreenQuad, 0, 2);
 
                     currentSource = vTarget;
                 }
             }
             finally
             {
+                _paramLightTex?.SetValue((Texture2D)null);
+                _paramDecayTex?.SetValue((Texture2D)null);
+                _device.Textures[0] = null;
                 _device.Textures[1] = null;
                 _device.SetRenderTargets(prevTargets);
                 _device.Viewport = prevViewport;
+                _device.BlendState = prevBlend;
+                _device.DepthStencilState = prevDepth;
+                _device.RasterizerState = prevRaster;
             }
         }
 
@@ -540,9 +561,10 @@ namespace RenderPipeline.Lighting
         {
             DisposeSurfaces();
             _effect?.Dispose(); _effect = null;
-            _quadBatch?.Dispose(); _quadBatch = null;
             _techH = null;
             _techV = null;
+            _paramLightTex = null;
+            _paramDecayTex = null;
             _paramTexelSize = null;
             _paramCutoff = null;
             _device = null;

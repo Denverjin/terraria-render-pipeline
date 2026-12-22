@@ -1,22 +1,61 @@
 // Terraria Render Pipeline - Milestone 2 GPU Light Propagation Shader (XNA 4.0 HiDef / SM 3.0)
 //
-// Performs exact 1D separable multi-step directional propagation with per-tile RGB decay.
-// Matches Terraria.Graphics.Light.LightMap.BlurLine physics:
-//   light_out(p) = max(light_in(p), max_{k=1..R} (light_in(p +/- k) * prod_{j=1..k} decay(p +/- j)))
-// Running 3-4 (Horizontal + Vertical) ping-pong iterations propagates 36-48 tiles with exact
-// solid-wall occlusion, per-channel water/honey attenuation, and isotropic corner wrap.
+// Provides matched vs_3_0 + ps_3_0 shaders (XNA 4.0 D3D9 forbids mixing SpriteBatch's
+// built-in vs_2_0 with ps_3_0) and compensates for D3D9 half-pixel rasterizer offset in
+// the vertex shader so texel centers align with zero drift across ping-pong passes.
 
-sampler2D LightTex : register(s0);
-sampler2D DecayTex : register(s1);
+texture LightTexture;
+sampler2D LightSampler = sampler_state
+{
+    Texture = <LightTexture>;
+    MinFilter = Point;
+    MagFilter = Point;
+    MipFilter = None;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+texture DecayTexture;
+sampler2D DecaySampler = sampler_state
+{
+    Texture = <DecayTexture>;
+    MinFilter = Point;
+    MagFilter = Point;
+    MipFilter = None;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
 
 float2 TexelSize;
 float CutoffThreshold;
 
 static const int STEP_RADIUS = 12;
 
+struct VSInput
+{
+    float4 Position : POSITION0;
+    float2 TexCoord : TEXCOORD0;
+};
+
+struct VSOutput
+{
+    float4 Position : POSITION0;
+    float2 TexCoord : TEXCOORD0;
+};
+
+VSOutput VS_FullscreenQuad(VSInput input)
+{
+    VSOutput output;
+    // Compensate D3D9 (-0.5, -0.5) pixel-center convention so pixel (x, y) samples
+    // exact texel center ((x + 0.5) / W, (y + 0.5) / H) with zero ping-pong drift.
+    output.Position = float4(input.Position.x - TexelSize.x, input.Position.y + TexelSize.y, 0.0, 1.0);
+    output.TexCoord = input.TexCoord;
+    return output;
+}
+
 float4 PropagateAxis(float2 uv, float2 stepDelta)
 {
-    float3 best = tex2D(LightTex, uv).rgb;
+    float3 best = tex2D(LightSampler, uv).rgb;
     float3 transNeg = float3(1.0, 1.0, 1.0);
     float3 transPos = float3(1.0, 1.0, 1.0);
 
@@ -30,37 +69,37 @@ float4 PropagateAxis(float2 uv, float2 stepDelta)
         float inNeg = step(0.0, uvNeg.x) * step(uvNeg.x, 1.0) * step(0.0, uvNeg.y) * step(uvNeg.y, 1.0);
         float inPos = step(0.0, uvPos.x) * step(uvPos.x, 1.0) * step(0.0, uvPos.y) * step(uvPos.y, 1.0);
 
-        float3 dNeg = tex2D(DecayTex, uvNeg).rgb * inNeg;
-        float3 dPos = tex2D(DecayTex, uvPos).rgb * inPos;
+        float3 dNeg = tex2D(DecaySampler, uvNeg).rgb * inNeg;
+        float3 dPos = tex2D(DecaySampler, uvPos).rgb * inPos;
 
         transNeg *= dNeg;
         transPos *= dPos;
 
-        float3 cNeg = tex2D(LightTex, uvNeg).rgb * transNeg;
-        float3 cPos = tex2D(LightTex, uvPos).rgb * transPos;
+        float3 cNeg = tex2D(LightSampler, uvNeg).rgb * transNeg;
+        float3 cPos = tex2D(LightSampler, uvPos).rgb * transPos;
 
         best = max(best, max(cNeg, cPos));
     }
 
-    // Match vanilla 0.0185 low-end cutoff so deep caves stay cleanly dark without quantization haze.
     best *= step(CutoffThreshold, best);
     return float4(best, 1.0);
 }
 
-float4 PS_PropagateHorizontal(float2 uv : TEXCOORD0) : COLOR0
+float4 PS_PropagateHorizontal(VSOutput input) : COLOR0
 {
-    return PropagateAxis(uv, float2(TexelSize.x, 0.0));
+    return PropagateAxis(input.TexCoord, float2(TexelSize.x, 0.0));
 }
 
-float4 PS_PropagateVertical(float2 uv : TEXCOORD0) : COLOR0
+float4 PS_PropagateVertical(VSOutput input) : COLOR0
 {
-    return PropagateAxis(uv, float2(0.0, TexelSize.y));
+    return PropagateAxis(input.TexCoord, float2(0.0, TexelSize.y));
 }
 
 technique PropagateHorizontal
 {
     pass P0
     {
+        VertexShader = compile vs_3_0 VS_FullscreenQuad();
         PixelShader = compile ps_3_0 PS_PropagateHorizontal();
     }
 }
@@ -69,6 +108,7 @@ technique PropagateVertical
 {
     pass P0
     {
+        VertexShader = compile vs_3_0 VS_FullscreenQuad();
         PixelShader = compile ps_3_0 PS_PropagateVertical();
     }
 }
