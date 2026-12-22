@@ -61,6 +61,7 @@ namespace RenderPipeline.Patches
         private static Vector2 _lastCameraModifierOffset;
         private static bool _hasCameraModifierOffset;
         private static long _drawStartTimestamp;
+        private static long _lastPerfLogTimestamp;
         private static RenderFrameContext _lastFrameContext;
 
         public static bool VSyncWritesPatched => _doUpdateVSyncPatched && _setDisplayModeVSyncPatched;
@@ -214,6 +215,7 @@ namespace RenderPipeline.Patches
             _hasCameraModifierOffset = false;
             _lastCameraModifierOffset = Vector2.Zero;
             _drawStartTimestamp = 0;
+            _lastPerfLogTimestamp = 0;
             _clock?.Reset();
             _lightingCadence?.Reset();
             _profiler?.Reset();
@@ -562,11 +564,40 @@ namespace RenderPipeline.Patches
             }
 
             _lastFrameContext.CameraScreenPosition = Main.screenPosition;
+            MaybeLogPerfSummary();
 
             if (__exception != null)
                 _log?.Error($"[EngineHooks] Main.DoDraw threw {__exception.GetType().Name}: {__exception.Message}");
 
             return __exception;
+        }
+
+        private static void MaybeLogPerfSummary()
+        {
+            if (_log == null || _profiler == null || _clock == null || !_clock.UnlockedTimingActive)
+                return;
+
+            long now = Stopwatch.GetTimestamp();
+            if (_lastPerfLogTimestamp == 0)
+            {
+                _lastPerfLogTimestamp = now;
+                return;
+            }
+            if ((now - _lastPerfLogTimestamp) < Stopwatch.Frequency * 5)
+                return;
+
+            _lastPerfLogTimestamp = now;
+            var gpuPass = _passHost?.GetPass(RenderStage.WorldLighting) as Pipeline.Passes.GpuLightingPass;
+            string lightTag = (gpuPass != null && gpuPass.OverridesVanilla)
+                ? $"GPU({gpuPass.DisplayName},allocs={gpuPass.SurfaceAllocationCount})"
+                : "CPU";
+            _log.Info(
+                $"[perf] GPU='{_lastFrameContext.AdapterDescription}' {_lastFrameContext.ScreenWidth}x{_lastFrameContext.ScreenHeight} {_lastFrameContext.GraphicsProfile} | " +
+                $"FPS={_profiler.DisplayFps:F1} TPS={_profiler.LogicTps:F1} Avg={_profiler.AvgFrameMs:F2}ms 1%={_profiler.OnePercentLowMs:F2}ms Pk={_profiler.PeakFrameMs:F1}ms | " +
+                $"Snap={_profiler.GetSectionMicroseconds(ProfileSection.SnapshotCapture):F0}us " +
+                $"Light={_profiler.GetSectionMicroseconds(ProfileSection.LightingStage):F0}us " +
+                $"Draw={_profiler.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0}us " +
+                $"Hud={_profiler.GetSectionMicroseconds(ProfileSection.ProfilerHud):F0}us | {lightTag}");
         }
 
         public static IEnumerable<CodeInstruction> DoDraw_Lighting_Transpiler(IEnumerable<CodeInstruction> instructions)
