@@ -35,10 +35,10 @@ namespace RenderPipeline.Pipeline.Passes
             if (!IsEnabled || context.Profiler == null || context.Clock == null)
                 return;
 
-            const int panelWidth = 312;
+            const int panelWidth = 348;
             const int graphHeight = 56;
             int passRows = _host != null ? _host.Entries.Count : 0;
-            int panelHeight = 178 + graphHeight + passRows * 14;
+            int panelHeight = 194 + graphHeight + passRows * 14;
 
             int x = Math.Max(12, UIRenderer.ScreenWidth - panelWidth - 16);
             int y = 64;
@@ -52,6 +52,11 @@ namespace RenderPipeline.Pipeline.Passes
             string title = $"RenderPipeline v0.1 | {context.GraphicsProfile} | {context.PresentationInterval}";
             UIRenderer.DrawTextShadow(title, cx, cy, 130, 210, 255);
             cy += 18;
+
+            string gpuDesc = string.IsNullOrEmpty(context.AdapterDescription) ? "Unknown GPU" : context.AdapterDescription;
+            if (gpuDesc.Length > 44) gpuDesc = gpuDesc.Substring(0, 41) + "...";
+            UIRenderer.DrawTextSmall($"GPU: {gpuDesc}", cx, cy, 200, 225, 255);
+            cy += 15;
 
             var prof = context.Profiler;
             var clk = context.Clock;

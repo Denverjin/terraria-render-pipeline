@@ -256,6 +256,19 @@ namespace RenderPipeline.Patches
             }
         }
 
+        public static string GetAdapterDescription()
+        {
+            try
+            {
+                string desc = Main.instance?.GraphicsDevice?.Adapter?.Description;
+                return string.IsNullOrWhiteSpace(desc) ? "Unknown GPU" : desc.Trim();
+            }
+            catch
+            {
+                return "Unknown GPU";
+            }
+        }
+
         public static bool ShouldUseUnlockedTiming()
         {
             return VSyncWritesPatched &&
@@ -518,7 +531,8 @@ namespace RenderPipeline.Patches
                     ScreenWidth = Main.screenWidth,
                     ScreenHeight = Main.screenHeight,
                     GraphicsProfile = GetGraphicsProfile(),
-                    PresentationInterval = GetPresentationInterval()
+                    PresentationInterval = GetPresentationInterval(),
+                    AdapterDescription = GetAdapterDescription()
                 };
 
                 // Execute custom pre-world / world passes (Milestone 1 passes are lightweight bridge descriptors).

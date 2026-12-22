@@ -277,6 +277,7 @@ namespace RenderPipeline
                 { "onePercentLowMs", _profiler?.OnePercentLowMs ?? 0f },
                 { "alpha", _clock?.Alpha ?? 0f },
                 { "graphicsProfile", EngineHooks.GetGraphicsProfile().ToString() },
+                { "adapterDescription", EngineHooks.GetAdapterDescription() },
                 { "presentationInterval", EngineHooks.GetPresentationInterval() },
                 { "vsyncPatched", _patchesApplied && EngineHooks.VSyncWritesPatched },
                 { "lightingPatched", _patchesApplied && EngineHooks.DoDrawLightingPatched },
