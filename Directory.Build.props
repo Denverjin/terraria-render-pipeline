@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <RepoRoot>$(MSBuildThisFileDirectory)</RepoRoot>
+    <RefsDir>$(RepoRoot)refs</RefsDir>
+    <SteamTerrariaDir Condition="'$(SteamTerrariaDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Terraria</SteamTerrariaDir>
+    <TerrariaExePath Condition="Exists('$(RefsDir)\Terraria.exe')">$(RefsDir)\Terraria.exe</TerrariaExePath>
+    <TerrariaExePath Condition="'$(TerrariaExePath)' == '' and Exists('$(SteamTerrariaDir)\Terraria.exe')">$(SteamTerrariaDir)\Terraria.exe</TerrariaExePath>
+    <CoreDllPath>$(RefsDir)\TerrariaModder.Core.dll</CoreDllPath>
+    <HarmonyDllPath>$(RefsDir)\0Harmony.dll</HarmonyDllPath>
+    <XnaGacRoot>C:\Windows\Microsoft.NET\assembly\GAC_32</XnaGacRoot>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,13 @@
+# Local binary references (Terraria.exe, TerrariaModder.Core.dll, 0Harmony.dll)
+refs/
+
+# Build & packaging outputs
+dist/
+bin/
+obj/
+
+# IDE & OS
+.vs/
+*.user
+.DS_Store
+Thumbs.db

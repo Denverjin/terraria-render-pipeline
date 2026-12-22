@@ -1,0 +1,149 @@
+using System;
+using Microsoft.Xna.Framework.Graphics;
+using RenderPipeline.Diagnostics;
+using TerrariaModder.Core.UI;
+
+namespace RenderPipeline.Pipeline.Passes
+{
+    /// <summary>
+    /// Real-time Render Pipeline diagnostic overlay rendered on FrameEvents.OnUIOverlay.
+    /// Displays FPS, 60 Hz logic TPS, 1% low frame time, a 240-frame frame-time bar chart
+    /// (color-coded by logic-tick vs partial render frames), active pass backends, and
+    /// dual-buffered snapshot entity counts.
+    /// </summary>
+    public sealed class ProfilerHudPass : IRenderPass
+    {
+        private readonly RenderPassHost _host;
+
+        public RenderStage Stage => RenderStage.ProfilerHud;
+        public string Id => "profiler-hud";
+        public string DisplayName => "Frame Profiler HUD";
+        public PassBackendKind BackendKind => PassBackendKind.NativeHud;
+        public bool IsEnabled { get; set; } = true;
+        public bool OverridesVanilla => false;
+
+        public ProfilerHudPass(RenderPassHost host)
+        {
+            _host = host;
+        }
+
+        public void OnAttach(GraphicsDevice device) { }
+        public void OnDetach() { }
+
+        public void Execute(ref RenderFrameContext context)
+        {
+            if (!IsEnabled || context.Profiler == null || context.Clock == null)
+                return;
+
+            const int panelWidth = 312;
+            const int graphHeight = 56;
+            int passRows = _host != null ? _host.Entries.Count : 0;
+            int panelHeight = 178 + graphHeight + passRows * 14;
+
+            int x = Math.Max(12, UIRenderer.ScreenWidth - panelWidth - 16);
+            int y = 64;
+
+            UIRenderer.DrawPanel(x, y, panelWidth, panelHeight, 14, 18, 28, 215);
+            UIRenderer.DrawRectOutline(x, y, panelWidth, panelHeight, 75, 130, 195, 220, 1);
+
+            int cx = x + 10;
+            int cy = y + 8;
+
+            string title = $"RenderPipeline v0.1 | {context.GraphicsProfile} | {context.PresentationInterval}";
+            UIRenderer.DrawTextShadow(title, cx, cy, 130, 210, 255);
+            cy += 18;
+
+            var prof = context.Profiler;
+            var clk = context.Clock;
+            string rateLine = $"FPS: {prof.DisplayFps:F1}  TPS: {prof.LogicTps:F1}  Avg: {prof.AvgFrameMs:F2}ms  1%Low: {prof.OnePercentLowMs:F2}ms";
+            UIRenderer.DrawTextSmall(rateLine, cx, cy, 235, 240, 248);
+            cy += 15;
+
+            string timingLine = $"Alpha: {context.Alpha:F2}  Unlocked: {(context.UnlockedTimingActive ? "ON" : "OFF")}  Cam: ({context.CameraScreenPosition.X:F1}, {context.CameraScreenPosition.Y:F1})";
+            UIRenderer.DrawTextSmall(timingLine, cx, cy, 185, 205, 225);
+            cy += 15;
+
+            if (context.LightingCadence != null)
+            {
+                var lc = context.LightingCadence;
+                string lightLine = $"Light Cadence: {(lc.IsEnabled ? lc.FullRelightsPerSecond + "Hz" : "EveryFrame")}  Run/Skip: {lc.ExecutedStages}/{lc.SkippedStages}";
+                UIRenderer.DrawTextSmall(lightLine, cx, cy, 255, 220, 135);
+                cy += 15;
+            }
+
+            // Section timings in microseconds
+            string secLine = $"Snap:{prof.GetSectionMicroseconds(ProfileSection.SnapshotCapture):F0}us  Draw:{prof.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0}us  Light:{prof.GetSectionMicroseconds(ProfileSection.LightingStage):F0}us";
+            UIRenderer.DrawTextSmall(secLine, cx, cy, 165, 235, 180);
+            cy += 15;
+
+            if (context.Snapshots != null && context.Snapshots.HasValidPair)
+            {
+                var c = context.Snapshots.Current.Counts;
+                string snapLine = $"Snap[{context.Snapshots.Current.LogicTickId}] P:{c.Players} N:{c.Npcs} Pr:{c.Projectiles} I:{c.Items} G:{c.Gore} D:{c.Dust}";
+                UIRenderer.DrawTextSmall(snapLine, cx, cy, 195, 195, 215);
+                cy += 16;
+            }
+            else
+            {
+                UIRenderer.DrawTextSmall("Snapshot: waiting for logic tick...", cx, cy, 160, 160, 175);
+                cy += 16;
+            }
+
+            // Frame-time histogram (240 bars, 1px wide, capped at 25ms scale; 16.67ms & 6.94ms reference lines)
+            int gx = cx;
+            int gy = cy;
+            int gw = Math.Min(FrameProfiler.HistoryCapacity, panelWidth - 20);
+            UIRenderer.DrawRect(gx, gy, gw, graphHeight, 8, 10, 16, 220);
+            UIRenderer.DrawRectOutline(gx, gy, gw, graphHeight, 55, 70, 95, 200, 1);
+
+            const float maxScaleMs = 25f;
+            int y60 = gy + graphHeight - (int)(16.67f / maxScaleMs * graphHeight);
+            int y144 = gy + graphHeight - (int)(6.94f / maxScaleMs * graphHeight);
+            UIRenderer.DrawRect(gx + 1, y60, gw - 2, 1, 200, 95, 95, 110);
+            UIRenderer.DrawRect(gx + 1, y144, gw - 2, 1, 90, 190, 120, 110);
+
+            int samples = prof.SampleCount;
+            int drawCount = Math.Min(samples, gw - 2);
+            int startOffset = samples - drawCount;
+            for (int i = 0; i < drawCount; i++)
+            {
+                float ms = prof.GetHistoryFrameMs(startOffset + i, out bool isTick);
+                int barH = Math.Max(1, Math.Min(graphHeight - 2, (int)(ms / maxScaleMs * (graphHeight - 2))));
+                int bx = gx + 1 + i;
+                int by = gy + graphHeight - 1 - barH;
+                if (ms > 16.7f)
+                    UIRenderer.DrawRect(bx, by, 1, barH, 235, 90, 85, 230);
+                else if (isTick)
+                    UIRenderer.DrawRect(bx, by, 1, barH, 245, 195, 80, 230);
+                else
+                    UIRenderer.DrawRect(bx, by, 1, barH, 80, 195, 245, 220);
+            }
+            cy += graphHeight + 8;
+
+            UIRenderer.DrawTextSmall("Frame Graph (Orange=60Hz Tick, Blue=Partial, Red>16.7ms)", cx, cy, 150, 165, 185);
+            cy += 15;
+
+            UIRenderer.DrawTextSmall("Registered Render Passes:", cx, cy, 130, 210, 255);
+            cy += 15;
+
+            if (_host != null)
+            {
+                for (int i = 0; i < _host.Entries.Count; i++)
+                {
+                    var e = _host.Entries[i];
+                    var p = e.Pass;
+                    string tag = p.BackendKind == PassBackendKind.LegacyBridge ? "LEG"
+                        : p.BackendKind == PassBackendKind.GpuShader ? "GPU"
+                        : p.BackendKind == PassBackendKind.GpuInstanced ? "INST"
+                        : "HUD";
+                    string row = $"[{(int)p.Stage}:{tag}] {p.DisplayName} ({e.EmaUs:F0}us)";
+                    byte r = p.BackendKind == PassBackendKind.LegacyBridge ? (byte)175 : (byte)120;
+                    byte g = p.BackendKind == PassBackendKind.LegacyBridge ? (byte)185 : (byte)245;
+                    byte b = p.BackendKind == PassBackendKind.LegacyBridge ? (byte)200 : (byte)165;
+                    UIRenderer.DrawTextSmall(row, cx + 4, cy, r, g, b);
+                    cy += 14;
+                }
+            }
+        }
+    }
+}

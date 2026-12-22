@@ -1,0 +1,19 @@
+{
+  "id": "render-pipeline",
+  "name": "Render Pipeline",
+  "version": "0.1.0",
+  "framework_version": ">=0.4.0",
+  "author": "Denverjin",
+  "description": "Next-generation decoupled rendering layer for vanilla Terraria (XNA 4.0 HiDef): dual-buffered 60 Hz world snapshots, pluggable render passes, four-stage lighting cadence, and real-time frame profiler HUD.",
+  "entry_dll": "RenderPipeline.dll",
+  "multiplayer": "client-only",
+  "incompatible_with": ["fps-unlocked"],
+  "keybinds": [
+    {
+      "id": "toggle_hud",
+      "label": "Toggle Profiler HUD",
+      "description": "Show or hide the Render Pipeline frame-time and pass profiler overlay.",
+      "default": "F8"
+    }
+  ]
+}
