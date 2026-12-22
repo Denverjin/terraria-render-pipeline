@@ -9,12 +9,19 @@ namespace RenderPipeline.Lighting
 {
     /// <summary>
     /// Isolates all reflection against Terraria's internal LightingEngine and LightMap.
-    /// Reuses vanilla tile light scanning, biome/buff decay parameters, per-frame dynamic lights,
-    /// scene metrics, and minimap light export while allowing GpuLightSolver to replace the
-    /// expensive CPU LightMap.Blur() propagation step.
+    ///
+    /// Splits static tile light scanning (~15 Hz or on camera margin exit) from dynamic
+    /// per-frame light injection (60 Hz) so moving torches and projectiles update smoothly
+    /// without paying full-screen TileLightScanner CPU cost on every logic tick.
     /// </summary>
     public sealed class LightingEngineBridge
     {
+        // Vanilla ProcessScan inflates screenTileArea by AREA_PADDING (28 tiles).
+        // Keeping a 20-tile safety margin allows up to 8 tiles of camera motion before
+        // forcing an early static rescan while guaranteeing full propagation reach at edges.
+        public const int StaticCacheSafetyPadding = 20;
+        public const int DefaultStaticScanInterval = 4;
+
         private readonly ILogger _log;
 
         private FieldInfo _newEngineField;
@@ -32,7 +39,17 @@ namespace RenderPipeline.Lighting
         private FieldInfo _lightMapColorsField;
         private FieldInfo _lightMapMaskField;
 
+        private Vector3[] _staticScanColors;
+        private Rectangle _staticScanProcessedArea;
+        private int _staticScanWidth;
+        private int _staticScanHeight;
+        private bool _staticScanValid;
+        private int _solvesSinceFullScan;
+        private uint _staticMaskVersion = 1;
+
         public bool IsBound { get; private set; }
+        public long FullScanCount { get; private set; }
+        public long CachedFastScanCount { get; private set; }
 
         public LightingEngineBridge(ILogger log = null)
         {
@@ -86,26 +103,54 @@ namespace RenderPipeline.Lighting
             return IsBound;
         }
 
+        public void InvalidateStaticScanCache()
+        {
+            _staticScanValid = false;
+            _solvesSinceFullScan = DefaultStaticScanInterval;
+            _staticMaskVersion++;
+        }
+
+        public static bool IsAreaWithinSafeBounds(Rectangle screenTileArea, Rectangle cachedProcessedArea)
+        {
+            if (cachedProcessedArea.Width <= StaticCacheSafetyPadding * 2 ||
+                cachedProcessedArea.Height <= StaticCacheSafetyPadding * 2)
+                return false;
+
+            int safeLeft = cachedProcessedArea.Left + StaticCacheSafetyPadding;
+            int safeTop = cachedProcessedArea.Top + StaticCacheSafetyPadding;
+            int safeRight = cachedProcessedArea.Right - StaticCacheSafetyPadding;
+            int safeBottom = cachedProcessedArea.Bottom - StaticCacheSafetyPadding;
+
+            return screenTileArea.Left >= safeLeft &&
+                   screenTileArea.Top >= safeTop &&
+                   screenTileArea.Right <= safeRight &&
+                   screenTileArea.Bottom <= safeBottom;
+        }
+
         public Rectangle GetAreaToLight()
         {
             return (Rectangle)_getAreaToLightMethod.Invoke(null, null);
         }
 
         /// <summary>
-        /// Runs vanilla tile scanning, biome/buff decay parameter setup, and dynamic per-frame
-        /// light injection into LightingEngine._workingLightMap without running CPU Blur().
+        /// Prepares LightingEngine._workingLightMap for GPU propagation.
+        /// Reuses the cached static tile scan when within camera safety bounds and within
+        /// staticScanInterval solves, overlaying only 60 Hz dynamic per-frame lights.
         /// </summary>
         public bool PrepareWorkingLightInput(
             Rectangle screenTileArea,
+            int staticScanInterval,
             out LightMap workingMap,
             out Vector3[] workingColors,
             out LightMaskMode[] workingMask,
-            out Rectangle processedArea)
+            out Rectangle processedArea,
+            out uint staticMaskVersion)
         {
             workingMap = null;
             workingColors = null;
             workingMask = null;
             processedArea = Rectangle.Empty;
+            staticMaskVersion = _staticMaskVersion;
 
             if (!IsBound)
                 return false;
@@ -116,9 +161,44 @@ namespace RenderPipeline.Lighting
 
             Main.render = true;
             _updateGlobalBrightnessMethod.Invoke(null, null);
+
+            int interval = Math.Max(1, staticScanInterval);
+            bool canReuseStatic = _staticScanValid &&
+                                  _solvesSinceFullScan < interval &&
+                                  IsAreaWithinSafeBounds(screenTileArea, _staticScanProcessedArea);
+
+            if (canReuseStatic)
+            {
+                workingMap = (LightMap)_workingLightMapField.GetValue(engine);
+                if (workingMap != null &&
+                    workingMap.Width == _staticScanWidth &&
+                    workingMap.Height == _staticScanHeight)
+                {
+                    workingColors = (Vector3[])_lightMapColorsField.GetValue(workingMap);
+                    workingMask = (LightMaskMode[])_lightMapMaskField.GetValue(workingMap);
+                    int elemCount = _staticScanWidth * _staticScanHeight;
+
+                    if (workingColors != null && workingMask != null &&
+                        workingColors.Length >= elemCount &&
+                        _staticScanColors != null && _staticScanColors.Length >= elemCount)
+                    {
+                        // Restore clean static tile emission before overlaying fresh 60 Hz dynamic lights.
+                        Array.Copy(_staticScanColors, workingColors, elemCount);
+                        _workingProcessedAreaField.SetValue(engine, _staticScanProcessedArea);
+                        _applyPerFrameLightsMethod.Invoke(engine, null);
+
+                        processedArea = _staticScanProcessedArea;
+                        staticMaskVersion = _staticMaskVersion;
+                        _solvesSinceFullScan++;
+                        CachedFastScanCount++;
+                        return true;
+                    }
+                }
+            }
+
+            // Full static tile scan path
             _processScanMethod.Invoke(engine, new object[] { screenTileArea });
             _updateLightDecayMethod.Invoke(engine, null);
-            _applyPerFrameLightsMethod.Invoke(engine, null);
 
             workingMap = (LightMap)_workingLightMapField.GetValue(engine);
             processedArea = (Rectangle)_workingProcessedAreaField.GetValue(engine);
@@ -127,7 +207,25 @@ namespace RenderPipeline.Lighting
 
             workingColors = (Vector3[])_lightMapColorsField.GetValue(workingMap);
             workingMask = (LightMaskMode[])_lightMapMaskField.GetValue(workingMap);
-            return workingColors != null && workingMask != null;
+            if (workingColors == null || workingMask == null)
+                return false;
+
+            // Snapshot clean static emission BEFORE ApplyPerFrameLights mutates _colors.
+            int count = workingMap.Width * workingMap.Height;
+            if (_staticScanColors == null || _staticScanColors.Length < count)
+                _staticScanColors = new Vector3[count];
+            Array.Copy(workingColors, _staticScanColors, count);
+            _staticScanProcessedArea = processedArea;
+            _staticScanWidth = workingMap.Width;
+            _staticScanHeight = workingMap.Height;
+            _staticScanValid = true;
+            _solvesSinceFullScan = 1;
+            _staticMaskVersion++;
+            staticMaskVersion = _staticMaskVersion;
+            FullScanCount++;
+
+            _applyPerFrameLightsMethod.Invoke(engine, null);
+            return true;
         }
 
         /// <summary>

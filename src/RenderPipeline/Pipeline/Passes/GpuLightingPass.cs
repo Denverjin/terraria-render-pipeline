@@ -61,6 +61,8 @@ namespace RenderPipeline.Pipeline.Passes
         public long SolvedFrames { get; private set; }
         public double LastSolveUs { get; private set; }
         public int SurfaceAllocationCount => _solver.SurfaceAllocationCount;
+        public long FullScanCount => _bridge.FullScanCount;
+        public long CachedFastScanCount => _bridge.CachedFastScanCount;
         public RenderTarget2D ActiveLightTexture => _solver.ActiveLightTexture;
         public Rectangle ActiveLightArea => _solver.ActiveLightArea;
         public bool IsSolverReady => _solverReady;
@@ -103,6 +105,7 @@ namespace RenderPipeline.Pipeline.Passes
             _logicTicksSinceSolve = _logicTickDivisor;
             _solveSequence = 0;
             _lastPausedSolveStamp = 0;
+            _bridge.InvalidateStaticScanCache();
             _solver.ResetReadbackRing();
         }
 
@@ -154,10 +157,12 @@ namespace RenderPipeline.Pipeline.Passes
                 Rectangle area = _bridge.GetAreaToLight();
                 if (!_bridge.PrepareWorkingLightInput(
                         area,
+                        LightingEngineBridge.DefaultStaticScanInterval,
                         out var workingMap,
                         out var workingColors,
                         out var workingMask,
-                        out var processedArea))
+                        out var processedArea,
+                        out uint staticMaskVersion))
                 {
                     return;
                 }
@@ -168,6 +173,7 @@ namespace RenderPipeline.Pipeline.Passes
                         workingMask,
                         processedArea,
                         Iterations,
+                        staticMaskVersion,
                         out var completedArea))
                 {
                     _bridge.CommitSolvedLightMap(completedArea, _solver);

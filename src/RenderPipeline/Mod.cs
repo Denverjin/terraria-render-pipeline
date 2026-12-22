@@ -249,6 +249,7 @@ namespace RenderPipeline
             _harmony?.UnpatchAll(HarmonyId);
             _patchesApplied = false;
             _snapshots?.Reset();
+            _clock?.Dispose();
             EngineHooks.ResetTransientState();
             _log?.Info("[RenderPipeline] Unloaded.");
         }

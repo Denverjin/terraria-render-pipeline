@@ -352,6 +352,7 @@ namespace RenderPipeline.Patches
                 {
                     _savedFrameSkipMode = Main.FrameSkipMode;
                     _wasOverriding = true;
+                    _clock?.SetHighResolutionTimer(true);
                     ResetTransientState();
                     _log?.Info($"[EngineHooks] Unlocked pipeline active - Mode={Mod.Mode}, MaxFps={Mod.MaxFps}");
                 }
@@ -359,6 +360,7 @@ namespace RenderPipeline.Patches
                 {
                     Main.FrameSkipMode = _savedFrameSkipMode;
                     _wasOverriding = false;
+                    _clock?.SetHighResolutionTimer(false);
                     SetVSync(true);
                     ResetTransientState();
                     _log?.Info("[EngineHooks] Unlocked pipeline deactivated; vanilla pacing restored");
@@ -589,7 +591,7 @@ namespace RenderPipeline.Patches
             _lastPerfLogTimestamp = now;
             var gpuPass = _passHost?.GetPass(RenderStage.WorldLighting) as Pipeline.Passes.GpuLightingPass;
             string lightTag = (gpuPass != null && gpuPass.OverridesVanilla)
-                ? $"GPU({gpuPass.DisplayName},allocs={gpuPass.SurfaceAllocationCount})"
+                ? $"GPU({gpuPass.DisplayName},allocs={gpuPass.SurfaceAllocationCount},scan={gpuPass.FullScanCount}/{gpuPass.CachedFastScanCount})"
                 : "CPU";
             _log.Info(
                 $"[perf] GPU='{_lastFrameContext.AdapterDescription}' {_lastFrameContext.ScreenWidth}x{_lastFrameContext.ScreenHeight} {_lastFrameContext.GraphicsProfile} | " +

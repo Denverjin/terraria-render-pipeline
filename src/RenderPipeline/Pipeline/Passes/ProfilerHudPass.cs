@@ -72,7 +72,7 @@ namespace RenderPipeline.Pipeline.Passes
             {
                 var gpuPass = _host.GetPass(RenderStage.WorldLighting) as GpuLightingPass;
                 string gpuLine = gpuPass != null
-                    ? $"Light GPU: {gpuPass.DisplayName}  {gpuPass.LastSolveUs:F0}us  Allocs:{gpuPass.SurfaceAllocationCount}"
+                    ? $"Light GPU: {gpuPass.DisplayName} {gpuPass.LastSolveUs:F0}us A:{gpuPass.SurfaceAllocationCount} C:{gpuPass.CachedFastScanCount}/{gpuPass.FullScanCount + gpuPass.CachedFastScanCount}"
                     : "Light GPU: Active";
                 UIRenderer.DrawTextSmall(gpuLine, cx, cy, 125, 245, 175);
                 cy += 15;
@@ -119,18 +119,26 @@ namespace RenderPipeline.Pipeline.Passes
             int samples = prof.SampleCount;
             int drawCount = Math.Min(samples, gw - 2);
             int startOffset = samples - drawCount;
-            for (int i = 0; i < drawCount; i++)
+            // Combine pairs of adjacent frames into 2px bars (max-pooled so spikes stay visible) to halve HUD DrawCalls.
+            for (int i = 0; i < drawCount; i += 2)
             {
                 float ms = prof.GetHistoryFrameMs(startOffset + i, out bool isTick);
+                if (i + 1 < drawCount)
+                {
+                    float ms2 = prof.GetHistoryFrameMs(startOffset + i + 1, out bool isTick2);
+                    if (ms2 > ms) ms = ms2;
+                    isTick = isTick || isTick2;
+                }
+                int barW = (i + 1 < drawCount) ? 2 : 1;
                 int barH = Math.Max(1, Math.Min(graphHeight - 2, (int)(ms / maxScaleMs * (graphHeight - 2))));
                 int bx = gx + 1 + i;
                 int by = gy + graphHeight - 1 - barH;
                 if (ms > 16.7f)
-                    UIRenderer.DrawRect(bx, by, 1, barH, 235, 90, 85, 230);
+                    UIRenderer.DrawRect(bx, by, barW, barH, 235, 90, 85, 230);
                 else if (isTick)
-                    UIRenderer.DrawRect(bx, by, 1, barH, 245, 195, 80, 230);
+                    UIRenderer.DrawRect(bx, by, barW, barH, 245, 195, 80, 230);
                 else
-                    UIRenderer.DrawRect(bx, by, 1, barH, 80, 195, 245, 220);
+                    UIRenderer.DrawRect(bx, by, barW, barH, 80, 195, 245, 220);
             }
             cy += graphHeight + 8;
 

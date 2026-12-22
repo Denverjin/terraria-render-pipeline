@@ -256,7 +256,33 @@ namespace RenderPipeline.Verification
                 Assert(cap178 == cap179 && cap178 >= 179 + 16 && cap178 % 32 == 0,
                     $"High-water-mark pool stabilizes 178/179 jitter to fixed capacity {cap178}");
 
-                // 7) Safe fallback check: GpuLightingPass without attached GraphicsDevice does not override vanilla
+                // 7) Static scan cache safety margin check (<= 8 tiles movement reuses cache, > 8 tiles rescans)
+                var baseScreen = new Rectangle(500, 300, 123, 70);
+                var processedBox = baseScreen;
+                processedBox.Inflate(28, 28);
+                var shiftedSmall = new Rectangle(508, 305, 123, 70);
+                var shiftedLarge = new Rectangle(509, 300, 123, 70);
+                Assert(LightingEngineBridge.IsAreaWithinSafeBounds(shiftedSmall, processedBox),
+                    "8-tile camera shift stays inside static scan safety margin");
+                Assert(!LightingEngineBridge.IsAreaWithinSafeBounds(shiftedLarge, processedBox),
+                    "9-tile camera shift exits safety margin and triggers static rescan");
+
+                // 8) Phase-locked 240 FPS FrameClock accuracy check (~200ms burst)
+                using (var paceClock = new FrameClock())
+                {
+                    paceClock.SetHighResolutionTimer(true);
+                    paceClock.PaceFrame(240); // prime phase
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    const int frames = 48; // exact 200ms at 240 FPS
+                    for (int f = 0; f < frames; f++)
+                        paceClock.PaceFrame(240);
+                    sw.Stop();
+                    double achievedFps = frames / sw.Elapsed.TotalSeconds;
+                    Assert(achievedFps >= 234.0 && achievedFps <= 246.0,
+                        $"Phase-locked 240 FPS limiter achieved {achievedFps:F1} FPS over {sw.Elapsed.TotalMilliseconds:F1} ms");
+                }
+
+                // 9) Safe fallback check: GpuLightingPass without attached GraphicsDevice does not override vanilla
                 var unattachedGpuPass = new GpuLightingPass();
                 Assert(!unattachedGpuPass.OverridesVanilla, "Unattached GpuLightingPass falls back cleanly to CPU lighting");
 

@@ -59,6 +59,7 @@ namespace RenderPipeline.Lighting
         private readonly int[] _ringWidth = new int[RingSlots];
         private readonly int[] _ringHeight = new int[RingSlots];
         private readonly bool[] _ringReady = new bool[RingSlots];
+        private readonly uint[] _slotDecayVersion = new uint[RingSlots];
         private int _writeSlot;
 
         private HalfVector4[] _uploadHalf;
@@ -174,6 +175,7 @@ namespace RenderPipeline.Lighting
                 _ringWidth[i] = 0;
                 _ringHeight[i] = 0;
                 _ringAreas[i] = Rectangle.Empty;
+                _slotDecayVersion[i] = 0;
             }
             _writeSlot = 0;
             _lastReadbackWidth = 0;
@@ -193,6 +195,7 @@ namespace RenderPipeline.Lighting
             LightMaskMode[] columnMajorMask,
             Rectangle processedArea,
             int iterations,
+            uint staticMaskVersion,
             out Rectangle completedArea)
         {
             completedArea = Rectangle.Empty;
@@ -211,7 +214,10 @@ namespace RenderPipeline.Lighting
             int clampedIter = Math.Max(1, Math.Min(6, iterations));
             int slot = _writeSlot;
 
-            PackAndUploadInputs(workingMap, columnMajorColors, columnMajorMask, width, height, slot);
+            bool uploadDecay = _slotDecayVersion[slot] != staticMaskVersion || staticMaskVersion == 0;
+            PackAndUploadInputs(workingMap, columnMajorColors, columnMajorMask, width, height, slot, uploadDecay);
+            if (uploadDecay)
+                _slotDecayVersion[slot] = staticMaskVersion;
             RunPropagationPasses(_emissiveRing[slot], _decayRing[slot], _readbackRing[slot], width, height, clampedIter);
 
             _ringAreas[slot] = processedArea;
@@ -389,14 +395,9 @@ namespace RenderPipeline.Lighting
             LightMaskMode[] colMask,
             int width,
             int height,
-            int slot)
+            int slot,
+            bool uploadDecay)
         {
-            Color decayAir = PackDecayColor(map.LightDecayThroughAir, map.LightDecayThroughAir, map.LightDecayThroughAir);
-            Color decaySolid = PackDecayColor(map.LightDecayThroughSolid, map.LightDecayThroughSolid, map.LightDecayThroughSolid);
-            Color decayCracked = PackDecayColor(map.LightDecayThroughCrackedBrick, map.LightDecayThroughCrackedBrick, map.LightDecayThroughCrackedBrick);
-            Color decayWater = PackDecayColor(map.LightDecayThroughWater.X, map.LightDecayThroughWater.Y, map.LightDecayThroughWater.Z);
-            Color decayHoney = PackDecayColor(map.LightDecayThroughHoney.X, map.LightDecayThroughHoney.Y, map.LightDecayThroughHoney.Z);
-
             int pixelCount = width * height;
             Rectangle subRect = new Rectangle(0, 0, width, height);
 
@@ -408,11 +409,8 @@ namespace RenderPipeline.Lighting
                     int colBase = x * height;
                     for (int y = 0; y < height; y++)
                     {
-                        int srcIdx = colBase + y;
-                        int dstIdx = y * width + x;
-                        Vector3 c = colColors[srcIdx];
-                        _uploadHalf[dstIdx] = new HalfVector4(c.X, c.Y, c.Z, 1f);
-                        _decayUpload[dstIdx] = SelectDecay(colMask[srcIdx], decayAir, decaySolid, decayCracked, decayWater, decayHoney);
+                        Vector3 c = colColors[colBase + y];
+                        _uploadHalf[y * width + x] = new HalfVector4(c.X, c.Y, c.Z, 1f);
                     }
                 }
                 _emissiveRing[slot].SetData(0, subRect, _uploadHalf, 0, pixelCount);
@@ -425,21 +423,35 @@ namespace RenderPipeline.Lighting
                     int colBase = x * height;
                     for (int y = 0; y < height; y++)
                     {
-                        int srcIdx = colBase + y;
-                        int dstIdx = y * width + x;
-                        Vector3 c = colColors[srcIdx];
-                        _uploadColor[dstIdx] = new Color(
+                        Vector3 c = colColors[colBase + y];
+                        _uploadColor[y * width + x] = new Color(
                             ClampByte(c.X * invScale),
                             ClampByte(c.Y * invScale),
                             ClampByte(c.Z * invScale),
                             (byte)255);
-                        _decayUpload[dstIdx] = SelectDecay(colMask[srcIdx], decayAir, decaySolid, decayCracked, decayWater, decayHoney);
                     }
                 }
                 _emissiveRing[slot].SetData(0, subRect, _uploadColor, 0, pixelCount);
             }
 
-            _decayRing[slot].SetData(0, subRect, _decayUpload, 0, pixelCount);
+            if (uploadDecay)
+            {
+                Color decayAir = PackDecayColor(map.LightDecayThroughAir, map.LightDecayThroughAir, map.LightDecayThroughAir);
+                Color decaySolid = PackDecayColor(map.LightDecayThroughSolid, map.LightDecayThroughSolid, map.LightDecayThroughSolid);
+                Color decayCracked = PackDecayColor(map.LightDecayThroughCrackedBrick, map.LightDecayThroughCrackedBrick, map.LightDecayThroughCrackedBrick);
+                Color decayWater = PackDecayColor(map.LightDecayThroughWater.X, map.LightDecayThroughWater.Y, map.LightDecayThroughWater.Z);
+                Color decayHoney = PackDecayColor(map.LightDecayThroughHoney.X, map.LightDecayThroughHoney.Y, map.LightDecayThroughHoney.Z);
+
+                for (int x = 0; x < width; x++)
+                {
+                    int colBase = x * height;
+                    for (int y = 0; y < height; y++)
+                    {
+                        _decayUpload[y * width + x] = SelectDecay(colMask[colBase + y], decayAir, decaySolid, decayCracked, decayWater, decayHoney);
+                    }
+                }
+                _decayRing[slot].SetData(0, subRect, _decayUpload, 0, pixelCount);
+            }
         }
 
         private void RunPropagationPasses(
