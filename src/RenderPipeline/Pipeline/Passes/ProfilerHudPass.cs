@@ -85,21 +85,26 @@ namespace RenderPipeline.Pipeline.Passes
                 cy += 15;
             }
 
-            // Chunked GPU solid tiles summary
+            // Chunked GPU solid tiles & background walls summary
             var chunkPass = _host?.GetPass(RenderStage.StaticWorldLayers) as ChunkTilePass;
-            if (chunkPass != null && chunkPass.OverridesVanilla)
+            var wallPass = _host?.GetPass(RenderStage.BackgroundWalls) as ChunkWallPass;
+            bool tileOn = chunkPass != null && chunkPass.OverridesVanilla;
+            bool wallOn = wallPass != null && wallPass.OverridesVanilla;
+            if (tileOn || wallOn)
             {
-                string chunkLine = $"Chunks GPU: V:{chunkPass.VisibleChunkCount} DC:{chunkPass.LastDrawCalls} C:{chunkPass.CachedChunkCount} R:{chunkPass.LastRebuiltCount} ({chunkPass.LastDrawUs:F0}us)";
-                UIRenderer.DrawTextSmall(chunkLine, cx, cy, 125, 245, 205);
+                string tInfo = tileOn ? $"T:{chunkPass.VisibleChunkCount}/{chunkPass.LastDrawCalls}dc" : "T:Leg";
+                string wInfo = wallOn ? $"W:{wallPass.VisibleChunkCount}/{wallPass.LastDrawCalls}dc" : "W:Leg";
+                double totalUs = (tileOn ? chunkPass.LastDrawUs : 0.0) + (wallOn ? wallPass.LastDrawUs : 0.0);
+                UIRenderer.DrawTextSmall($"Chunks GPU: {tInfo}  {wInfo}  ({totalUs:F0}us)", cx, cy, 125, 245, 205);
             }
             else
             {
-                UIRenderer.DrawTextSmall("Chunks GPU: Legacy TileTarget Fallback", cx, cy, 200, 195, 165);
+                UIRenderer.DrawTextSmall("Chunks GPU: Legacy Tile/Wall Fallback", cx, cy, 200, 195, 165);
             }
             cy += 15;
 
             // Section timings in microseconds
-            string secLine = $"Snap:{prof.GetSectionMicroseconds(ProfileSection.SnapshotCapture):F0} Draw:{prof.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0} Lt:{prof.GetSectionMicroseconds(ProfileSection.LightingStage):F0} Ch:{prof.GetSectionMicroseconds(ProfileSection.ChunkTileDraw):F0}us";
+            string secLine = $"Lt:{prof.GetSectionMicroseconds(ProfileSection.LightingStage):F0} Ch:{prof.GetSectionMicroseconds(ProfileSection.ChunkTileDraw):F0} In:{prof.GetSectionMicroseconds(ProfileSection.EntityInterpolation):F0} PP:{prof.GetSectionMicroseconds(ProfileSection.PostProcess):F0} Dr:{prof.GetSectionMicroseconds(ProfileSection.VanillaDoDraw):F0}us";
             UIRenderer.DrawTextSmall(secLine, cx, cy, 165, 235, 180);
             cy += 15;
 
@@ -170,6 +175,7 @@ namespace RenderPipeline.Pipeline.Passes
                     string tag = p.BackendKind == PassBackendKind.LegacyBridge ? "LEG"
                         : p.BackendKind == PassBackendKind.GpuShader ? "GPU"
                         : p.BackendKind == PassBackendKind.GpuInstanced ? "INST"
+                        : p.BackendKind == PassBackendKind.SnapshotInterpolated ? "INTP"
                         : "HUD";
                     string row = $"[{(int)p.Stage}:{tag}] {p.DisplayName} ({e.EmaUs:F0}us)";
                     byte r = p.BackendKind == PassBackendKind.LegacyBridge ? (byte)175 : (byte)120;

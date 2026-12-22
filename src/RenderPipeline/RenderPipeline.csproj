@@ -41,6 +41,7 @@
   <ItemGroup>
     <EmbeddedResource Include="Shaders\LightPropagation.fxb" LogicalName="RenderPipeline.Shaders.LightPropagation.fxb" />
     <EmbeddedResource Include="Shaders\ChunkTile.fxb" LogicalName="RenderPipeline.Shaders.ChunkTile.fxb" />
+    <EmbeddedResource Include="Shaders\PostProcess.fxb" LogicalName="RenderPipeline.Shaders.PostProcess.fxb" />
     <None Include="manifest.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="$(RepoRoot)README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

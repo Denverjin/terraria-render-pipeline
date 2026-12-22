@@ -165,16 +165,24 @@ namespace RenderPipeline.Verification
                 Assert(EngineHooks.InitializeReflection(), "EngineHooks.InitializeReflection succeeded against real Terraria.exe");
                 var unattachedGpuForHooks = new GpuLightingPass();
                 var unattachedChunkForHooks = new ChunkTilePass(unattachedGpuForHooks);
-                EngineHooks.BindServices(null, clock, cadence, new WorldSnapshotRing(1, 1, 1, 1, 1, 1), prof, host, unattachedChunkForHooks);
+                var unattachedWallForHooks = new ChunkWallPass(unattachedGpuForHooks);
+                var interpForHooks = new EntityInterpolationPass();
+                var postForHooks = new PostProcessPass();
+                EngineHooks.BindServices(
+                    null, clock, cadence, new WorldSnapshotRing(1, 1, 1, 1, 1, 1), prof, host,
+                    unattachedChunkForHooks, unattachedWallForHooks, interpForHooks, postForHooks);
                 var harmony = new Harmony("verify.renderpipeline.standalone");
                 EngineHooks.ApplyAll(harmony);
                 Assert(EngineHooks.VSyncWritesPatched, "DoUpdate (2) + SetDisplayMode (1) VSync transpilers matched");
                 Assert(EngineHooks.DoDrawLightingPatched, "DoDraw lighting cadence transpiler matched 1 per-frame call");
                 Assert(EngineHooks.CameraTranspilerPatched, "DoDraw_UpdateCameraPosition sub-pixel transpiler matched");
                 Assert(EngineHooks.ChunkTileHooksPatched, "DoDraw_Tiles_Solid, TileDrawing.Draw & DrawSingleTile chunk hooks matched");
-                Assert(EngineHooks.ChunkDirtyHooksCount == 10, $"All 10 WorldGen/Wiring/NetMessage dirty-invalidation hooks bound (got {EngineHooks.ChunkDirtyHooksCount})");
+                Assert(EngineHooks.ChunkDirtyHooksCount == 10, $"All 10 WorldGen/Wiring/NetMessage tile dirty hooks bound (got {EngineHooks.ChunkDirtyHooksCount})");
+                Assert(EngineHooks.ChunkWallHooksPatched, "DoDraw_WallsAndBlacks, WallDrawing.DrawWalls & FullTile wall hooks matched");
+                Assert(EngineHooks.WallDirtyHooksCount == 5, $"All 5 WorldGen wall dirty hooks bound (got {EngineHooks.WallDirtyHooksCount})");
+                Assert(EngineHooks.PostProcessHooksPatched, "FilterManager.CanCapture & EndCapture post-process hooks matched");
                 harmony.UnpatchAll("verify.renderpipeline.standalone");
-                Assert(true, "All 9 Harmony patch groups compiled & unpatched cleanly");
+                Assert(true, "All 10 Harmony patch groups compiled & unpatched cleanly");
 
                 Console.WriteLine("\n=== 6. Milestone 2 GPU Lighting Shader, Bridge & Propagation Parity Verification ===");
                 byte[] shaderBytes = GpuLightSolver.LoadEmbeddedShaderBytecode();
@@ -327,6 +335,101 @@ namespace RenderPipeline.Verification
                 var unattachedChunkPass = new ChunkTilePass(unattachedGpuPass);
                 Assert(!unattachedChunkPass.OverridesVanilla && !unattachedChunkPass.IsTileOwnedByReadyChunk(16, 16),
                     "Unattached ChunkTilePass falls back cleanly to vanilla TileTarget");
+
+                Console.WriteLine("\n=== 8. Background Wall Chunks, Entity Interpolation & Post-Process Verification ===");
+                using (var wallCache = new WallChunkCache())
+                {
+                    wallCache.PrepareVisibleChunks(null, 0, 0, 63, 63);
+                    Assert(wallCache.CachedChunkCount == 4, $"2x2 wall chunk viewport populates 4 cache slots (got {wallCache.CachedChunkCount})");
+                    Assert(!wallCache.IsWallOwnedByReadyChunk(10, 10), "Unbuilt wall chunks report false ownership so vanilla draws them");
+
+                    wallCache.PrepareVisibleChunks(null, 0, 0, 20 * 32 - 1, 10 * 32 - 1);
+                    Assert(wallCache.CachedChunkCount == WallChunkCache.MaxCachedChunks,
+                        $"WallChunkCache LRU eviction enforces MaxCachedChunks={WallChunkCache.MaxCachedChunks} (got {wallCache.CachedChunkCount})");
+                }
+                var unattachedWallPass = new ChunkWallPass(unattachedGpuPass);
+                Assert(!unattachedWallPass.OverridesVanilla, "Unattached ChunkWallPass falls back cleanly to vanilla WallTarget");
+
+                // End-to-end EntityInterpolationPass apply + atomic restore test on real Terraria entity instances
+                var testPlayer = (Terraria.Player)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Terraria.Player));
+                testPlayer.active = true;
+                testPlayer.position = new Vector2(120f, 240f);
+                testPlayer.itemLocation = new Vector2(128f, 244f);
+                testPlayer.itemAnimation = 10;
+                testPlayer.itemRotation = 0.6f;
+
+                var testNpc = (Terraria.NPC)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Terraria.NPC));
+                testNpc.active = true;
+                testNpc.type = 1;
+                testNpc.position = new Vector2(340f, 420f);
+                testNpc.rotation = 0.8f;
+
+                var testProj = (Terraria.Projectile)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Terraria.Projectile));
+                testProj.active = true;
+                testProj.type = 14;
+                testProj.position = new Vector2(520f, 660f);
+                testProj.rotation = 2.0f;
+
+                var testDustObj = (Terraria.Dust)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(Terraria.Dust));
+                testDustObj.active = true;
+                testDustObj.type = 6;
+                testDustObj.position = new Vector2(80f, 90f);
+                testDustObj.rotation = 1.2f;
+
+                var testPlayers = new[] { testPlayer };
+                var testNpcs = new[] { testNpc };
+                var testProjs = new[] { testProj };
+                var testDust = new[] { testDustObj };
+
+                var ring = new WorldSnapshotRing(1, 1, 1, 1, 1, 1);
+                ring.Previous.Players[0] = new PlayerSample { Active = true, Generation = 1, Position = new Vector2(100f, 200f), ItemLocation = new Vector2(108f, 204f), ItemAnimation = 11, ItemRotation = 0.2f };
+                ring.Current.Players[0] = new PlayerSample { Active = true, Generation = 1, Position = new Vector2(120f, 240f), ItemLocation = new Vector2(128f, 244f), ItemAnimation = 10, ItemRotation = 0.6f };
+                ring.Previous.Npcs[0] = new EntitySample { Active = true, Generation = 2, Type = 1, Position = new Vector2(300f, 400f), Rotation = 0.0f };
+                ring.Current.Npcs[0] = new EntitySample { Active = true, Generation = 2, Type = 1, Position = new Vector2(340f, 420f), Rotation = 0.8f };
+                ring.Previous.Projectiles[0] = new EntitySample { Active = true, Generation = 3, Type = 14, Position = new Vector2(500f, 600f), Rotation = 1.0f };
+                ring.Current.Projectiles[0] = new EntitySample { Active = true, Generation = 3, Type = 14, Position = new Vector2(520f, 660f), Rotation = 2.0f };
+                ring.Previous.Dust[0] = new EntitySample { Active = true, Generation = 4, Type = 6, Position = new Vector2(60f, 70f), Rotation = 0.4f };
+                ring.Current.Dust[0] = new EntitySample { Active = true, Generation = 4, Type = 6, Position = new Vector2(80f, 90f), Rotation = 1.2f };
+                typeof(WorldSnapshotRing).GetField("_hasValidPair", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(ring, true);
+
+                var interpPass = new EntityInterpolationPass();
+                interpPass.BeginDrawScopeCore(ring, 0.5f, prof, testPlayers, testNpcs, testProjs, null, null, testDust);
+                Assert(interpPass.IsScopeActive && interpPass.LastInterpolatedCount == 4,
+                    $"EntityInterpolationPass interpolated 4 entities at Alpha=0.5 (got {interpPass.LastInterpolatedCount})");
+                Assert(Math.Abs(testPlayer.position.X - 110f) < 0.01f &&
+                       Math.Abs(testPlayer.itemLocation.X - 118f) < 0.01f &&
+                       Math.Abs(testPlayer.itemRotation - 0.4f) < 0.01f &&
+                       Math.Abs(testNpc.position.X - 320f) < 0.01f &&
+                       Math.Abs(testNpc.rotation - 0.4f) < 0.01f &&
+                       Math.Abs(testProj.position.Y - 630f) < 0.01f &&
+                       Math.Abs(testDustObj.position.X - 70f) < 0.01f,
+                    "Player (+held item), NPC, projectile, and dust interpolated to exact midpoints");
+
+                interpPass.EndDrawScopeCore(testPlayers, testNpcs, testProjs, null, null, testDust);
+                Assert(!interpPass.IsScopeActive &&
+                       testPlayer.position == new Vector2(120f, 240f) &&
+                       testPlayer.itemLocation == new Vector2(128f, 244f) &&
+                       testPlayer.itemRotation == 0.6f &&
+                       testNpc.position == new Vector2(340f, 420f) &&
+                       testNpc.rotation == 0.8f &&
+                       testProj.position == new Vector2(520f, 660f) &&
+                       testDustObj.position == new Vector2(80f, 90f),
+                    "EndDrawScopeCore restored all simulation fields bit-for-bit without leakage");
+
+                // PostProcessPass embedded shader & toggle checks
+                byte[] postShaderBytes = PostProcessPass.LoadEmbeddedShaderBytecode();
+                Assert(postShaderBytes != null && postShaderBytes.Length > 2000,
+                    $"Embedded PostProcess.fxb loaded ({postShaderBytes?.Length ?? 0} bytes)");
+                uint postMagic = BitConverter.ToUInt32(postShaderBytes, 0);
+                Assert(postMagic == 0xBCF00BCFu, $"PostProcess.fxb has valid XNA 4.0 Effect magic 0x{postMagic:X8}");
+
+                var postPass = new PostProcessPass();
+                postPass.Configure(pixelArtFilter: false, subtleBloom: false, bloomIntensityPercent: 0);
+                Assert(!postPass.IsEnabled && !postPass.IsActiveForRendering,
+                    "PostProcessPass stays completely idle (zero redirect overhead) when both effects are disabled");
+                postPass.Configure(pixelArtFilter: true, subtleBloom: true, bloomIntensityPercent: 25);
+                Assert(postPass.IsEnabled && !postPass.IsActiveForRendering,
+                    "Unattached PostProcessPass safely reports inactive until HiDef GraphicsDevice attaches");
 
                 Console.WriteLine("\nALL RENDER PIPELINE VERIFICATIONS PASSED!");
                 return 0;

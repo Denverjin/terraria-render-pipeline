@@ -37,7 +37,10 @@ namespace RenderPipeline
         private FrameProfiler _profiler;
         private RenderPassHost _passHost;
         private GpuLightingPass _gpuLightingPass;
+        private ChunkWallPass _chunkWallPass;
         private ChunkTilePass _chunkTilePass;
+        private EntityInterpolationPass _entityInterpolationPass;
+        private PostProcessPass _postProcessPass;
         private ProfilerHudPass _hudPass;
 
         private bool _contentReady;
@@ -55,7 +58,12 @@ namespace RenderPipeline
         internal static string GpuLightingRate = "60 Hz";
         internal static int GpuLightingPasses = 3;
         internal static bool GpuChunkTilesEnabled = true;
+        internal static bool GpuChunkWallsEnabled = true;
         internal static int ChunkRebuildsPerFrame = 4;
+        internal static bool EntityInterpolationEnabled = true;
+        internal static bool PixelArtFilterEnabled = true;
+        internal static bool SubtleBloomEnabled = true;
+        internal static int BloomIntensity = 25;
         internal static string LightingRefreshRate = "15 Hz (Vanilla)";
         internal static bool CaptureSnapshots = true;
         internal static bool ShowProfilerHud = true;
@@ -79,7 +87,10 @@ namespace RenderPipeline
             _profiler = new FrameProfiler();
             _passHost = new RenderPassHost(_log);
             _gpuLightingPass = new GpuLightingPass(_log);
+            _chunkWallPass = new ChunkWallPass(_gpuLightingPass, _log);
             _chunkTilePass = new ChunkTilePass(_gpuLightingPass, _log);
+            _entityInterpolationPass = new EntityInterpolationPass();
+            _postProcessPass = new PostProcessPass(_log);
             _hudPass = new ProfilerHudPass(_passHost);
 
             RegisterDefaultPasses();
@@ -105,9 +116,10 @@ namespace RenderPipeline
         {
             _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.SkyBackground, "legacy-sky", "Sky & Parallax (Legacy Bridge)"));
             _passHost.RegisterOrReplace(_gpuLightingPass);
+            _passHost.RegisterOrReplace(_chunkWallPass);
             _passHost.RegisterOrReplace(_chunkTilePass);
-            _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.DynamicEntities, "legacy-entities", "Entities & Particles (Legacy Bridge)"));
-            _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.PostProcess, "legacy-postprocess", "Filters & Water Shaders (Legacy Bridge)"));
+            _passHost.RegisterOrReplace(_entityInterpolationPass);
+            _passHost.RegisterOrReplace(_postProcessPass);
             _passHost.RegisterOrReplace(new LegacyBridgePass(RenderStage.InterfaceAndCursor, "legacy-ui", "Interface & High-Rate Cursor"));
             _passHost.RegisterOrReplace(_hudPass);
         }
@@ -124,13 +136,21 @@ namespace RenderPipeline
             GpuLightingRate = _config.GpuLightingRate;
             GpuLightingPasses = _config.GpuLightingPasses;
             GpuChunkTilesEnabled = _config.GpuChunkTiles;
+            GpuChunkWallsEnabled = _config.GpuChunkWalls;
             ChunkRebuildsPerFrame = _config.ChunkRebuildsPerFrame;
+            EntityInterpolationEnabled = _config.EntityInterpolation;
+            PixelArtFilterEnabled = _config.PixelArtFilter;
+            SubtleBloomEnabled = _config.SubtleBloom;
+            BloomIntensity = _config.BloomIntensity;
             LightingRefreshRate = _config.LightingRefreshRate;
             CaptureSnapshots = _config.CaptureSnapshots;
             ShowProfilerHud = _config.ShowProfilerHud;
 
             _gpuLightingPass?.Configure(GpuLightingEnabled, GpuLightingPasses, GpuLightingRate);
             _chunkTilePass?.Configure(GpuChunkTilesEnabled, ChunkRebuildsPerFrame);
+            _chunkWallPass?.Configure(GpuChunkWallsEnabled, ChunkRebuildsPerFrame);
+            _entityInterpolationPass?.Configure(EntityInterpolationEnabled);
+            _postProcessPass?.Configure(PixelArtFilterEnabled, SubtleBloomEnabled, BloomIntensity);
             _lightingCadence?.Configure(LightingCadence.ParseOption(LightingRefreshRate));
             if (_hudPass != null)
                 _hudPass.IsEnabled = ShowProfilerHud;
@@ -139,7 +159,7 @@ namespace RenderPipeline
         public void OnConfigChanged()
         {
             LoadConfig();
-            _log?.Info($"[RenderPipeline] Config reloaded (Enabled={Enabled}, Mode={Mode}, MaxFps={MaxFps}, GpuLight={GpuLightingEnabled}/{GpuLightingRate}/{GpuLightingPasses}x, GpuChunks={GpuChunkTilesEnabled}/{ChunkRebuildsPerFrame}, CpuFallback={LightingRefreshRate}, Hud={ShowProfilerHud})");
+            _log?.Info($"[RenderPipeline] Config reloaded (Enabled={Enabled}, Mode={Mode}, MaxFps={MaxFps}, GpuLight={GpuLightingEnabled}/{GpuLightingRate}/{GpuLightingPasses}x, Tiles={GpuChunkTilesEnabled}, Walls={GpuChunkWallsEnabled}, Interp={EntityInterpolationEnabled}, Sharp={PixelArtFilterEnabled}, Bloom={SubtleBloomEnabled}/{BloomIntensity}%, Hud={ShowProfilerHud})");
         }
 
         private void ToggleHud()
@@ -169,7 +189,17 @@ namespace RenderPipeline
                         return;
                     }
                     _snapshots = WorldSnapshotRing.CreateForVanilla();
-                    EngineHooks.BindServices(_log, _clock, _lightingCadence, _snapshots, _profiler, _passHost, _chunkTilePass);
+                    EngineHooks.BindServices(
+                        _log,
+                        _clock,
+                        _lightingCadence,
+                        _snapshots,
+                        _profiler,
+                        _passHost,
+                        _chunkTilePass,
+                        _chunkWallPass,
+                        _entityInterpolationPass,
+                        _postProcessPass);
                     _resourcesReady = true;
                 }
 
@@ -237,7 +267,10 @@ namespace RenderPipeline
         {
             _snapshots?.Reset();
             _gpuLightingPass?.ResetWorldState();
+            _chunkWallPass?.ResetWorldState();
             _chunkTilePass?.ResetWorldState();
+            _entityInterpolationPass?.ResetWorldState();
+            _postProcessPass?.ResetWorldState();
             EngineHooks.ResetTransientState();
         }
 
@@ -245,7 +278,10 @@ namespace RenderPipeline
         {
             _snapshots?.Reset();
             _gpuLightingPass?.ResetWorldState();
+            _chunkWallPass?.ResetWorldState();
             _chunkTilePass?.ResetWorldState();
+            _entityInterpolationPass?.ResetWorldState();
+            _postProcessPass?.ResetWorldState();
             EngineHooks.ResetTransientState();
         }
 
@@ -283,6 +319,16 @@ namespace RenderPipeline
                 { "gpuChunkVisible", _chunkTilePass?.VisibleChunkCount ?? 0 },
                 { "gpuChunkCached", _chunkTilePass?.CachedChunkCount ?? 0 },
                 { "gpuChunkDrawCalls", _chunkTilePass?.LastDrawCalls ?? 0 },
+                { "gpuChunkWallsEnabled", GpuChunkWallsEnabled },
+                { "gpuChunkWallsActive", _chunkWallPass != null && _chunkWallPass.OverridesVanilla },
+                { "gpuWallVisible", _chunkWallPass?.VisibleChunkCount ?? 0 },
+                { "gpuWallDrawCalls", _chunkWallPass?.LastDrawCalls ?? 0 },
+                { "entityInterpolationEnabled", EntityInterpolationEnabled },
+                { "entityInterpolatedCount", _entityInterpolationPass?.LastInterpolatedCount ?? 0 },
+                { "pixelArtFilterEnabled", PixelArtFilterEnabled },
+                { "subtleBloomEnabled", SubtleBloomEnabled },
+                { "bloomIntensity", BloomIntensity },
+                { "postProcessActive", _postProcessPass != null && _postProcessPass.IsActiveForRendering },
                 { "lightingRefreshRate", LightingRefreshRate },
                 { "captureSnapshots", CaptureSnapshots },
                 { "showProfilerHud", ShowProfilerHud },
@@ -298,6 +344,8 @@ namespace RenderPipeline
                 { "lightingPatched", _patchesApplied && EngineHooks.DoDrawLightingPatched },
                 { "cameraPatched", _patchesApplied && EngineHooks.CameraTranspilerPatched },
                 { "chunkTilesPatched", _patchesApplied && EngineHooks.ChunkTileHooksPatched },
+                { "chunkWallsPatched", _patchesApplied && EngineHooks.ChunkWallHooksPatched },
+                { "postProcessPatched", _patchesApplied && EngineHooks.PostProcessHooksPatched },
                 { "snapshotTickId", _snapshots != null && _snapshots.HasValidPair ? _snapshots.Current.LogicTickId : 0u }
             };
         }

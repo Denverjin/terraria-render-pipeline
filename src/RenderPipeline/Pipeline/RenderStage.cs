@@ -9,12 +9,13 @@ namespace RenderPipeline.Pipeline
     {
         SkyBackground = 0,
         WorldLighting = 1,
-        StaticWorldLayers = 2,
-        DynamicEntities = 3,
-        PostProcess = 4,
-        WorldOverlays = 5,
-        InterfaceAndCursor = 6,
-        ProfilerHud = 7
+        BackgroundWalls = 2,
+        StaticWorldLayers = 3,
+        DynamicEntities = 4,
+        PostProcess = 5,
+        WorldOverlays = 6,
+        InterfaceAndCursor = 7,
+        ProfilerHud = 8
     }
 
     public enum PassBackendKind
@@ -22,6 +23,7 @@ namespace RenderPipeline.Pipeline
         LegacyBridge = 0,
         GpuShader = 1,
         GpuInstanced = 2,
-        NativeHud = 3
+        NativeHud = 3,
+        SnapshotInterpolated = 4
     }
 }

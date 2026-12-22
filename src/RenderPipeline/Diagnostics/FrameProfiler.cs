@@ -12,7 +12,9 @@ namespace RenderPipeline.Diagnostics
         CustomPasses = 4,
         ProfilerHud = 5,
         ChunkTileDraw = 6,
-        Count = 7
+        EntityInterpolation = 7,
+        PostProcess = 8,
+        Count = 9
     }
 
     /// <summary>

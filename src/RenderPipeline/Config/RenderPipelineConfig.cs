@@ -33,8 +33,23 @@ namespace RenderPipeline.Config
         [Client, Label("GPU Chunked Solid Tiles"), Description("Batch static 32x32 world-space solid terrain chunks in GPU vertex buffers and sample live GPU lighting per pixel.")]
         public bool GpuChunkTiles { get; set; } = true;
 
-        [Client, Label("Chunk Rebuilds Per Frame"), Description("Maximum number of dirty 32x32 tile chunks rebuilt per display frame during world panning or mining (1-16)."), Range(1, 16)]
+        [Client, Label("GPU Chunked Background Walls"), Description("Batch static 32x32 world-space background wall chunks in GPU vertex buffers and sample live GPU lighting per pixel.")]
+        public bool GpuChunkWalls { get; set; } = true;
+
+        [Client, Label("Chunk Rebuilds Per Frame"), Description("Maximum number of dirty 32x32 tile or wall chunks rebuilt per display frame during world panning or mining (1-16)."), Range(1, 16)]
         public int ChunkRebuildsPerFrame { get; set; } = 4;
+
+        [Client, Label("High-Refresh Entity Interpolation"), Description("Interpolate players, NPCs, projectiles, items, gore, and dust between 60 Hz logic snapshots during rendering without mutating game simulation.")]
+        public bool EntityInterpolation { get; set; } = true;
+
+        [Client, Label("Pixel-Art Sharp Filter"), Description("Apply an XNA HiDef sharp-bilinear pixel-art filter to the composited world before UI rendering for crisp pixel edges under zoom.")]
+        public bool PixelArtFilter { get; set; } = true;
+
+        [Client, Label("Subtle Light Bloom"), Description("Add a lightweight half-resolution Gaussian bloom glow to bright light sources and magic effects without affecting UI text.")]
+        public bool SubtleBloom { get; set; } = true;
+
+        [Client, Label("Bloom Intensity (%)"), Description("Strength of the subtle light bloom pass when enabled (0-100)."), Range(0, 100)]
+        public int BloomIntensity { get; set; } = 25;
 
         [Client, Label("CPU Fallback Lighting Rate"), Description("Four-stage Color lighting relights per second when GPU Lighting is disabled or unavailable."), Options("15 Hz (Vanilla)", "30 Hz", "60 Hz", "Every Frame")]
         public string LightingRefreshRate { get; set; } = "15 Hz (Vanilla)";
